@@ -1,0 +1,227 @@
+# 路面视频正投影全景
+
+把 MarsLogger 录制的路面视频、相机日志和 IMU 日志转换为带透明背景的路面正投影全景。脚本校正镜头畸变，结合影像和 IMU 估计各帧的姿态，再把确认可见的路面投到同一地面坐标系。同一地面位置由一张经过验证的原帧供图，未拍到或证据不足的区域保持透明。
+
+## 1. 环境和依赖
+
+项目在 Windows PowerShell 和 Anaconda 中验证。以下用 `road-panorama` 作为环境名示例。已有环境时，激活自己的环境，并在项目根目录检查依赖版本。
+
+```powershell
+python -c "import sys, cv2, numpy, scipy; print(sys.version); print(cv2.__version__, numpy.__version__, scipy.__version__)"
+```
+
+| 依赖 | 已验证版本 | 用途 |
+| --- | --- | --- |
+| Python | 3.11.17 | 运行脚本。全景文件校验使用 Python 3.11 引入的 `hashlib.file_digest` |
+| `opencv-python` | 5.0.0.93（`cv2.__version__` 为 5.0.0） | MP4 解码、棋盘角点、相机标定、光流、SIFT、稳健单应估计、投影和 PNG 编码 |
+| `numpy` | 2.4.6 | 日志读取、矩阵运算和图像数组 |
+| `scipy` | 1.17.1 | 旋转表示、稳健最小二乘和稀疏位姿优化 |
+
+需要从头建立环境时，可按下列版本安装。视频解码走 OpenCV 的视频后端，命令行直接调用 Python。内参、联合标定和转换可在 CPU 上运行。
+
+```powershell
+conda create -n road-panorama python=3.11 pip
+conda activate road-panorama
+python -m pip install opencv-python==5.0.0.93 numpy==2.4.6 scipy==1.17.1
+```
+
+## 2. 准备录制数据
+
+| 位置 | 内容 |
+| --- | --- |
+| `toBeConverted/checkerboard/` | 一次完整的棋盘格录制，供两步标定共同使用 |
+| `toBeConverted/YYYY_MM_DD_HH_MM_SS/` | 一段完整的路面录制。每段录制独立转换 |
+| `camera-calibration/` | 内参脚本、标定参数、角点缓存和棋盘姿态 |
+| `uni-calibration/` | 相机与 IMU 联合标定脚本、参数和报告 |
+| `converted/` | 按录制目录名存放全景和元数据 |
+
+将自己的 MarsLogger 录制放入相应目录，依次生成内参和联合标定文件，再转换路面视频。保留原视频和对应日志。编辑、转码、裁切或提前旋转 MP4 会改变标定使用的像素或帧时间约定。输入使用原始编码像素，坐标 `x` 向右、`y` 向下，脚本关闭 MP4 自动旋转。路面视频和标定视频应使用相同的镜头、变焦和编码尺寸。
+
+| 文件 | 脚本读取的内容 |
+| --- | --- |
+| `movie.mp4` | 原始 MP4 |
+| `frame_timestamps.txt` | 首行为表头，此后每帧一个纳秒时间戳，按视频顺序严格递增 |
+| `gyro_accel.csv` | 首行为表头。列顺序为纳秒时间戳、三轴角速度（rad/s）、三轴加速度（m/s²） |
+| `movie_metadata.csv` | 全景转换时读取。用 `Timestamp[nanosec]` 配对可用的 `Exposure time[nanosec]` 和 `Frame readout time[nanosec]` 数据 |
+| `edge_epochs.txt` | MarsLogger 导出的附带记录，可和录制目录一起保留 |
+
+标定默认对应 **7 列 × 10 行方格**，即 **6 列 × 9 行内角点**，共 54 点，默认方格边长为 **22.5 mm（0.0225 m）**。使用其他棋盘时，通过内参命令指定实际内角点数和实测方格边长。拍摄时固定棋盘，移动手机，从不同距离和角度拍到完整棋盘，并让棋盘覆盖画面的中央与四周。联合标定还需要绕三个轴的转动，以及几段低动态观测。对于旋转对称的棋盘，保持连续可见有助于跟踪同一角点顺序。MarsLogger 的 `IMU Frequency` 使用 `Delay Normal`，计算使用日志中的实际时间间隔。
+
+拍路面时保持相邻画面有足够的共同地面。在转弯和掉头处，尽量让前后画面共同看到有辨识度的裂缝、接缝或路面纹理。过快摆动、运动模糊、积水反光和长时间遮挡都会降低可靠覆盖。
+
+## 3. 相机内参标定
+
+先标定相机内参，再标定相机与 IMU。已有与本次手机及拍摄设置匹配的两份验证结果时，可直接进入转换。
+
+```powershell
+python camera-calibration/calibrate.py
+```
+
+脚本检测并跟踪完整棋盘，检查外圈方格的交替亮度来排除黑框误检，再在原始分辨率精化角点。原始帧时间戳和 MP4 帧数、呈现时间也需要对应。按连续两秒区段划分训练、模型选择和独立测试视图，同时比较径向和切向畸变模型，并检查选定模型在全画幅上的可逆性。
+
+在输出目录查看这些结果。
+
+| 文件 | 内容 |
+| --- | --- |
+| `intrinsics.json` | 相机矩阵 `K`、畸变系数 `dist`、原始编码尺寸、留出误差和 `validated` 标志 |
+| `board_poses.csv` | 逐帧时间戳及棋盘到相机的位姿。旋转用 Rodrigues 向量，平移用米。仅写入重投影 RMS 小于 2.5 px 的姿态 |
+| `checkerboard_observations.npz` | 角点、帧号、时间戳及源文件指纹，供复用 |
+| `board_preview.jpg` | 完整棋盘角点的检查图 |
+| `report.md` | 输入覆盖、候选畸变模型和验证结果 |
+
+通过条件为训练与留出测试的重投影 RMS 均小于 1.5 px，留出逐帧 RMS 的 P95 小于 2.5 px。应检查 `intrinsics.json` 的 `validated: true`。全画幅可逆性和棋盘实际覆盖范围是两项不同的检查，覆盖范围外的畸变精度依赖模型外推。
+
+### 内参命令参数
+
+表中的默认路径相对于项目根目录。手动传入的相对路径由当前工作目录解析。
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `--session 目录` | `toBeConverted/checkerboard` | 棋盘录制的目录路径，读取其中的 `movie.mp4` 和 `frame_timestamps.txt` |
+| `--out 目录` | `camera-calibration` | 参数、报告和角点缓存的输出目录 |
+| `--reuse-observations` | 关闭，重新检测角点 | 从 `--out` 目录读取现有角点缓存。视频、时间戳指纹及内角点行列需一致 |
+| `--cols 列数` | `6` | 棋盘横向内角点数，整数，最少 3 |
+| `--rows 行数` | `9` | 棋盘纵向内角点数，整数，最少 3 |
+| `--square-size-mm 毫米` | `22.5` | 单个方格的实测边长，单位为毫米，允许小数 |
+| `-h`、`--help` | 关闭 | 打印帮助并退出 |
+
+复用当前输出中的棋盘角点，重新拟合内参。
+
+```powershell
+python camera-calibration/calibrate.py --reuse-observations
+```
+
+例如，用一块 **9 列 × 6 行方格**、每格 **30 mm** 的棋盘标定。方格数在每个方向上各减 1，即为传给脚本的内角点数。
+
+```powershell
+python camera-calibration/calibrate.py --session ".\data\new-checkerboard" --out .\calib-run\camera --cols 8 --rows 5 --square-size-mm 30
+python uni-calibration/calibrate_imu.py --session ".\data\new-checkerboard" --poses .\calib-run\camera\board_poses.csv --intrinsics .\calib-run\camera\intrinsics.json --output .\calib-run\imu
+```
+
+更换内角点行列时应重新检测。单独修正格边长时，可复用同一视频、同一内角点行列的缓存来重新拟合内参和棋盘位姿。两种情况都需用新结果重新做联合标定。
+
+## 4. 相机与 IMU 联合标定
+
+内参通过后，使用**同一次棋盘录制**的 IMU 日志和刚生成的棋盘姿态。联合标定从 `intrinsics.json` 读取内角点行列和格边长。
+
+```powershell
+python uni-calibration/calibrate_imu.py
+```
+
+联合标定以固定棋盘为参考系。它将棋盘到相机的姿态转成相机轨迹，用带时间权重的局部三次拟合估计角速度、角加速度和光心加速度，再用 SciPy 拟合 IMU 到相机的旋转、陀螺仪常偏和有效时间偏移。时间符号为 `t_camera = t_imu + time_offset_camera_minus_imu_s`，搜索范围固定为 ±0.30 s。这个偏移可包含传感器滤波和曝光取样造成的有效延迟。
+
+加速度模型考虑固定重力模长、加速度计常偏和相机到 IMU 的杠杆臂，并用零杠杆臂基线作对照。低动态下的重力方向以留出时间段独立复核。估计结果保存在 `joint.json`，训练与留出结果见输出目录的 `report.md`。项目通过 OpenCV 和 SciPy 完成离线估计，Kalibr 可作为标定原理参考。
+
+进入转换前，检查以下三个布尔值都为 `true`。联合标定脚本会保存各分量的验证状态，检查这些字段才能确认标定可用于转换。
+
+```powershell
+$joint = Get-Content -Raw .\uni-calibration\joint.json | ConvertFrom-Json
+$joint | Select-Object rotation_validated, gravity_direction_validated, time_offset_validated
+```
+
+杠杆臂结果单独记录在 `translation_validated`。全景转换使用经验证的旋转、时间偏移和重力相关信息，地面位移由影像配准估计。
+
+### 联合标定命令参数
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `--poses 文件` | `camera-calibration/board_poses.csv` | 内参阶段导出的棋盘姿态。联合标定使用误差不超过 2.0 px 的姿态 |
+| `--intrinsics 文件` | `camera-calibration/intrinsics.json` | 与该姿态文件配套且已通过验证的内参 |
+| `--session 目录` | `toBeConverted/checkerboard` | 同一次棋盘录制目录，从中读取 `gyro_accel.csv` |
+| `--output 目录` | `uni-calibration` | `joint.json` 和 `report.md` 的输出目录 |
+| `--radius-s 秒` | `0.23` | 视觉轨迹三次拟合的时间半窗口 |
+| `-h`、`--help` | 关闭 | 打印帮助并退出 |
+
+每次重做内参后都要同步重做联合标定。转换会核对 `joint.json` 中记录的 `intrinsics.json` 的 SHA-256，所以自定义标定目录时保持内参文件名为 `intrinsics.json`，并把同一份文件传给两条命令。例如，将新的标定结果保存在独立目录。
+
+```powershell
+python camera-calibration/calibrate.py --session ".\data\checkerboard" --out .\calib-run\camera
+python uni-calibration/calibrate_imu.py --session ".\data\checkerboard" --poses .\calib-run\camera\board_poses.csv --intrinsics .\calib-run\camera\intrinsics.json --output .\calib-run\imu
+```
+
+## 5. 转换路面视频
+
+在项目根目录执行以下命令。第一条转换默认输入目录中全部按时间命名的录制，第二条只转换指定录制并固定为横向，其中的日期目录是示例。第三条使用自定义路径和上节生成的一对标定文件。
+
+```powershell
+python panorama.py
+python panorama.py --session 2025_01_01_12_00_00 --orientation horizontal
+python panorama.py --input ".\data\road" --output ".\road-results" --intrinsics .\calib-run\camera\intrinsics.json --joint .\calib-run\imu\joint.json
+```
+
+结果保存在输出根目录下对应的录制子目录。重跑同一段会更新该目录中的本次输出。要并排比较两个结果，可为第二次运行指定其他 `--output`。横向或竖向以道路主方向为准，转弯保有原来的平面几何。
+
+### 全景命令参数
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `--input 目录` | `toBeConverted` | MarsLogger 录制目录的上一级 |
+| `--output 目录` | `converted` | 全景输出根目录 |
+| `--session 录制目录名` | 省略时按名称依次转换输入根目录中符合 `YYYY_MM_DD_HH_MM_SS` 形式的目录 | 例如 `2025_01_01_12_00_00` |
+| `--orientation 模式` | `auto` | `auto` 对齐到最近的水平或竖直轴，`horizontal` 对齐到水平轴，`vertical` 对齐到竖直轴 |
+| `--intrinsics 文件` | `camera-calibration/intrinsics.json` | 使用已验证的相机内参文件 |
+| `--joint 文件` | `uni-calibration/joint.json` | 使用与内参指纹一致且旋转、重力方向、时差检查通过的联合标定文件 |
+| `--road-masks 文件` | 项目根目录的 `road_masks.json`，文件缺失时使用空配置 | 指定按录制目录名组织的人工复核 JSON。传入内容为 `{}` 的文件可对全部录制使用自动选区 |
+| `-h`、`--help` | 关闭 | 打印帮助并退出 |
+
+人工复核条目按目录名查找，并用 `first_timestamp_ns` 与首帧核对。多边形字段 `include_ground_polygon` 和 `occluded_ground_polygons` 使用重建地面坐标。高级字段 `curb_observations` 使用去畸变画面中的归一化点坐标和从零开始的帧号，包含分组及留出标记，适用于已观测路沿的录制。其余录制由姿态和多视图一致性确定选区。
+
+### 结果和坐标
+
+| 文件或字段 | 如何使用 |
+| --- | --- |
+| `panorama.png` | 8 位彩色 PNG，带透明通道。裂缝识别等处理时，用 alpha 或 `coverage.png` 屏蔽空白 |
+| `coverage.png` | 单通道覆盖图，0 为未覆盖，255 为有效路面。与全景的 alpha 对齐 |
+| `source_frame.png` | 像素来源图。0 为未覆盖，其余值为原视频从零开始的帧号加 1。最多 65,535 帧使用单通道 uint16；更长视频使用三通道 uint16，以 OpenCV 的 B 保存低 16 位、G 保存高 16 位、R 为 0 |
+| `metadata.json` | 尺寸、输出方向、帧位姿和单应矩阵、配准诊断、覆盖统计、产品 SHA-256 |
+| `detail_tiles.zip` | 大范围录制触发缩小总览时生成。按 `detail_atlas.tiles` 读取 `panorama/` 及配套的 `source_frame/` PNG 图块和各块原点 |
+
+`H_ground_units_to_png` 将地面坐标变换到最终 PNG，已包含旋转、比例和画布平移。每帧的 `H_undistorted_original_px_to_png` 将**原始编码尺寸下已去畸变的像素**映射到总览。由原始视频像素开始时，可先用 `cv2.undistortPoints(..., P=K)` 去畸变；再对齐次点乘单应矩阵，最后除以第三分量。细节图块使用 `detail_atlas.H_ground_units_to_px` 得到细节全图像素，再减去该图块的 `origin_px`。总览与细节图块方向相同，各自使用自己的比例和原点。
+
+地面坐标以首帧相机高度为尺度单位。`scale.pixels_per_first_camera_height` 保存实际栅格比例，`metres_per_pixel` 为 `null`。将裂缝宽度换算为毫米需要额外的实际尺度参考。`orientation` 记录选择的轴、参考方向和顺时针旋转角。
+
+### 如何检查转换
+
+- 查看 `registration_status`、`registered_frame_range`、`unmatched_keyframes` 和 `unsupported_keyframes`。配准完整时状态为 `complete`；只能定位部分录制时会保存可定位区域并标为 `partial`，命令返回退出码 2。全部目标录制完整时返回 0。命令用法错误也可能返回 2，可结合终端错误和元数据判断。
+- 查看 `validation` 中留出边的重投影误差和 3 px 内的匹配数。指标采用去畸变后的**工作图像像素**。用 `optimizer` 检查路沿或跨程校正是否获准采用。
+- 在 `motion_events` 核对转弯、掉头和已验证的远距离回访。在 `turn_sampling` 查看通过验证的补采帧。用覆盖图和来源图判断特定区域是否有原帧支持。
+
+## 6. 算法实现
+
+1. **时间配对与去畸变。** 用日志的实际纳秒时间统一视频和 IMU，应用验证过的有效时差。加速度变换到相机坐标，以时间邻近性及与重力模长的接近程度加权，作为俯仰和横滚先验。去偏后的角速度沿竖直方向积分，提供相对航向变化。工作分辨率保持原画幅比例，近地射线与有效去畸变范围限制参与匹配的像素。[日志与姿态初始化](panorama.py)
+2. **关键帧跟踪和位姿图。** 自动模式以金字塔 Lucas–Kanade 光流跨中间原帧传递地面特征，辅以 SIFT 匹配。先留出部分匹配，再用 USAC MAGSAC 拟合单应，并检查留出误差及内点分布。相邻帧建立时序边，近距离重访与远距离外观检索建立候选回访边。稀疏稳健最小二乘联合优化平面位置、航向、相对高度和倾角；地面对应点在同一平面内相互约束。自动模式在连接不完整时尝试更密的关键帧。[位姿图](panorama.py) · [回访检索](road_loops.py) · [稀疏优化](road_bundle.py)
+3. **转弯、掉头和重复路面。** 结合 IMU 航向、视觉航向和行进方向标记运动事件。远距离回访把候选路面校正到近似统一视角，再用双向描述子匹配、留出几何及原片纹理复核。逆向通行和转弯重叠的合并以多组可靠的同地对应为依据。转弯附近还会用长间隔影像以及轨迹附近的地面纹理复核位姿。[回访检索](road_loops.py) · [反向匹配](road_crossing.py) · [转弯重叠](road_turn_overlap.py)
+4. **路沿与转弯补采。** 直行段用多帧观测估计路沿方向。转弯附近的路沿修正只用反复可识别的**路沿与路面接触线**，并比较多视角下同一纵向位置的投影。修正需要保持相邻帧与留出匹配的一致性。补采帧分别对前后已定位关键帧验证，并使用多个有平移的近时刻视角确认可见地面；已有关键帧的位姿保持不变。[直线观测](road_geometry.py) · [直行修正](road_refine.py) · [路沿接触线](road_turn_curbs.py) · [像素支持](road_coverage.py)
+5. **覆盖、清晰度与输出方向。** 将多帧地面射线正投影到同一平面，以近时刻的实际重叠判断有效地面，优先使用有平移的观测。行进轨迹的局部直行方向按距离投票，反向通行对同一轴投票；行进证据不足时，用覆盖轮廓或地面基准轴。旋转、逆投影和去畸变合入一次原帧取样。双向缩小时进行面积预滤波；原始尺度下使用受相邻源像素范围限制的双三次插值，覆盖边缘使用双线性插值。输出逐像素以清晰度、采样密度、预估模糊和覆盖支持选择一帧，并写入来源索引。[覆盖判定](road_coverage.py) · [方向判定](road_orientation.py) · [原帧取样和图块](road_raster.py)
+
+每帧的位姿变量为 `[x, y, yaw, log(height), pitch, roll]`。去畸变后的像素经内参逆矩阵变成相机射线。俯仰和横滚将射线转到地面基准，再按射线深度求交、乘以该帧相对高度，并用航向与平面平移放到统一坐标。代码把这些运算组合成一个平面单应，再左乘地面到输出栅格的矩阵。首帧的平面位置、航向和相机高度定义重建的参考系。
+
+在自动模式下，`optimizer.automatic_curb_refinement` 记录直行路沿校正及反向通行的 `opposite_pass_bundle`，`turn_geometry` 记录长间隔匹配和轨迹附近的地面复核，`turn_overlap` 记录急转弯重叠匹配及 `curb_contact` 检查。诊断只在对应流程运行时出现。
+
+同一帧对的多个光流轨迹合并计算，共用 OpenCV 的图像金字塔。渲染的双三次颜色限制通过原帧上的 2 × 2 最小值、最大值滤波计算，再按投影位置查询。总览通过掩模更新获选像素，细节图块使用兼容其磁盘布局的数组写入。每条轨迹的通过条件、颜色边界及单帧像素归属规则沿用同一套判定。
+
+实际耗时随录制内容、覆盖面积及机器负载变化。
+
+### 固定实现值
+
+以下为代码中的实现值，和上面的命令行默认值一起影响结果。
+
+| 项目 | 当前值 |
+| --- | --- |
+| 工作图像宽度 | 720 px；例如 1440 × 1920 输入对应 720 × 960 工作图像 |
+| 关键帧间隔 | 初始最大 7 帧；转动较快时可缩短到 4 或 2 帧。自动模式断链时可尝试最大间隔 3 帧、2 帧 |
+| 时间对齐验证 | MP4 呈现时间和帧日志的相对时间差上限为半个中位帧间隔 |
+| 匹配留出 | 每 5 个候选匹配预先留出 1 个；几何验证包含 3 个工作像素内的一致性检查 |
+| 栅格首选比例 | 每首帧相机高度 420 px；缩小总览时，细节图块按首选比例输出 |
+| 总览预算 | 64,000,000 像素，单边上限 28,000 px；超预算时等比例缩小总览 |
+| 细节图块 | 以 1024 × 1024 px 划分，仅保存有支持像素的块，边缘块可更小 |
+
+算法假设道路局部近似平面。起伏、坡度急变、高出地面的物体、低纹理、重复铺装、反光和模糊会影响配准与覆盖。长路线上的回访只有在可取得可靠图像证据时才能闭合。下游可结合原视频和 `source_frame.png` 复核细裂缝或可疑接缝。
+
+## 7. 文档维护
+
+当功能、命令参数、默认值、依赖、输入要求、输出格式或算法行为改变时，在同一次提交中更新本 README。使用对应脚本的 `--help` 核对参数表，再检查示例和相关的标定或输出文件。标定数据和样例数值以对应报告、参数 JSON 和验收记录为准。
+
+## 8. 许可证
+
+代码以 MIT 许可证发布。完整条款见 [LICENSE](LICENSE)。

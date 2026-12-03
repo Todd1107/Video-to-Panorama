@@ -1,0 +1,19 @@
+__pycache__/
+*.py[cod]
+
+# Local recordings, calibration results, outputs and reviewed masks.
+/toBeConverted/*
+!/toBeConverted/checkerboard/
+/toBeConverted/checkerboard/*
+!/toBeConverted/checkerboard/.gitkeep
+/converted/*
+!/converted/.gitkeep
+/camera-calibration/*
+!/camera-calibration/calibrate.py
+/uni-calibration/*
+!/uni-calibration/calibrate_imu.py
+/road_masks.json
+/AGENTS.md
+/data/
+/calib-run/
+/road-results/
