@@ -13,7 +13,6 @@ __pycache__/
 /uni-calibration/*
 !/uni-calibration/calibrate_imu.py
 /road_masks.json
-/AGENTS.md
 /data/
 /calib-run/
 /road-results/
