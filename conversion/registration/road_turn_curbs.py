@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import cv2 as cv
 import numpy as np
 
-from road_geometry import project
+from .road_geometry import project
 
 
 @dataclass

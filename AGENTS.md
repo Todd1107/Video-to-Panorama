@@ -6,6 +6,7 @@
 
 ## 目录约定
 
+- 根目录的 Python 入口为 `calibrate.py` 和 `panorama.py`。一键标定流程位于 `calibration/`，转换流程位于 `conversion/`，配准和渲染实现分别位于其 `registration/` 和 `rendering/` 子目录。
 - `toBeConverted/` 存放输入样例，包括路面视频和标定棋盘格素材。以时间命名的文件夹是 MarsLogger 录制会话，棋盘格放在 `toBeConverted/checkerboard/`。
 - `converted/` 存放由路面视频生成的全景图片及相关元数据。
 - `camera-calibration/` 用于存放相机内参标定脚本及报告。
@@ -20,7 +21,7 @@
 
 ## 运行与输出
 
-激活准备好的 Python 环境后，在项目目录依次运行 `python camera-calibration/calibrate.py`、`python uni-calibration/calibrate_imu.py` 和 `python panorama.py`。重跑内参后同步重跑联合标定。只转换某个录制目录时可传入 `--session`。
+激活准备好的 Python 环境后，在项目目录运行 `python calibrate.py`，依次完成内参和联合标定并生成 `uni-calibration/calibration-summary.md`。两步通过验证后才更新参数。需要调试时仍可单独运行 `python camera-calibration/calibrate.py` 或 `python uni-calibration/calibrate_imu.py`。使用 `python panorama.py` 转换路面视频，只转换某个录制目录时可传入 `--session`。
 
 - 默认棋盘为 6 列 × 9 行内角点。标定使用 MP4 原始编码像素方向，转换视频沿用相机标定的编码尺寸。转换使用经验证的旋转、低动态重力方向和有效时差，地面位移由图像估计。
 - 新录制默认按相机姿态确定近地选区。关键帧之间用中间视频帧逐步跟踪，并用稳健几何验证筛掉错误对应。`road_masks.json` 可按首帧时间戳指定经人工复核的地面边界、遮挡和路缘观测。

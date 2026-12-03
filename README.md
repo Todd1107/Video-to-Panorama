@@ -27,10 +27,13 @@ conda activate road-panorama
 python -m pip install opencv-python==5.0.0.93 numpy==2.4.6 scipy==1.17.1
 ```
 
-## 2. 准备录制数据
+## 2. 目录结构与录制数据
 
 | 位置 | 内容 |
 | --- | --- |
+| `calibrate.py`、`panorama.py` | 根目录的两个 Python 入口，分别运行标定和转换 |
+| `calibration/` | 一键标定流程，调度内参、联合标定及汇总报告 |
+| `conversion/` | 转换主流程。位姿配准在 `registration/`，覆盖、方向与图像渲染在 `rendering/` |
 | `toBeConverted/checkerboard/` | 一次完整的棋盘格录制，供两步标定共同使用 |
 | `toBeConverted/YYYY_MM_DD_HH_MM_SS/` | 一段完整的路面录制。每段录制独立转换 |
 | `camera-calibration/` | 内参脚本、标定参数、角点缓存和棋盘姿态 |
@@ -51,9 +54,42 @@ python -m pip install opencv-python==5.0.0.93 numpy==2.4.6 scipy==1.17.1
 
 拍路面时保持相邻画面有足够的共同地面。在转弯和掉头处，尽量让前后画面共同看到有辨识度的裂缝、接缝或路面纹理。过快摆动、运动模糊、积水反光和长时间遮挡都会降低可靠覆盖。
 
-## 3. 相机内参标定
+## 3. 一次完成标定
 
-先标定相机内参，再标定相机与 IMU。已有与本次手机及拍摄设置匹配的两份验证结果时，可直接进入转换。
+将一份包含视频、帧时间戳和 IMU 日志的棋盘录制放入 `toBeConverted/checkerboard/`。激活 Python 环境，在项目根目录运行一次即可完成两步标定。
+
+```powershell
+python calibrate.py
+```
+
+脚本先标定内参，再用同一次录制的 IMU 日志和刚生成的棋盘姿态做联合标定。内参、IMU 到相机的旋转、重力方向和时差通过验证后，才更新转换用的两份参数。
+
+- `camera-calibration/intrinsics.json`、`camera-calibration/report.md` 保存内参和详细报告。
+- `uni-calibration/joint.json`、`uni-calibration/report.md` 保存联合标定结果和详细报告。
+- `uni-calibration/calibration-summary.md` 汇总两步报告和本次验证状态。如果失败，汇总记录未通过的步骤，已有正式标定参数继续保留。
+
+已有与本次手机及拍摄设置匹配的标定文件时，可直接执行 `python panorama.py`。要将新标定结果保存到独立目录，可以用以下命令。示例棋盘为 8 列 × 5 行内角点，每格 30 mm。
+
+```powershell
+python calibrate.py --session ".\data\new-checkerboard" --output .\calib-run --cols 8 --rows 5 --square-size-mm 30
+```
+
+### 一次标定命令参数
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `--session 目录` | `toBeConverted/checkerboard` | 两步共同使用的棋盘录制目录 |
+| `--output 目录` | 项目根目录 | 在指定目录下建立 `camera-calibration` 和 `uni-calibration`，两步产物及汇总报告都保存在其中 |
+| `--reuse-observations` | 关闭，重新检测角点 | 读取输出目录下 `camera-calibration/checkerboard_observations.npz`，使用匹配的角点缓存重新拟合 |
+| `--cols 列数` | `6` | 棋盘横向内角点数 |
+| `--rows 行数` | `9` | 棋盘纵向内角点数 |
+| `--square-size-mm 毫米` | `22.5` | 单个方格的实测边长 |
+| `--radius-s 秒` | `0.23` | 联合标定的视觉轨迹拟合半窗口 |
+| `-h`、`--help` | 关闭 | 打印帮助并退出 |
+
+### 单步相机内参标定
+
+需要单独调试内参时，可直接运行子脚本。
 
 ```powershell
 python camera-calibration/calibrate.py
@@ -93,16 +129,9 @@ python camera-calibration/calibrate.py
 python camera-calibration/calibrate.py --reuse-observations
 ```
 
-例如，用一块 **9 列 × 6 行方格**、每格 **30 mm** 的棋盘标定。方格数在每个方向上各减 1，即为传给脚本的内角点数。
+方格数在每个方向上各减 1，即为传给脚本的内角点数。更换内角点行列时应重新检测。单独修正格边长时，可复用同一视频、同一内角点行列的缓存来重新拟合内参和棋盘位姿。使用一次标定入口可同步重做联合标定。
 
-```powershell
-python camera-calibration/calibrate.py --session ".\data\new-checkerboard" --out .\calib-run\camera --cols 8 --rows 5 --square-size-mm 30
-python uni-calibration/calibrate_imu.py --session ".\data\new-checkerboard" --poses .\calib-run\camera\board_poses.csv --intrinsics .\calib-run\camera\intrinsics.json --output .\calib-run\imu
-```
-
-更换内角点行列时应重新检测。单独修正格边长时，可复用同一视频、同一内角点行列的缓存来重新拟合内参和棋盘位姿。两种情况都需用新结果重新做联合标定。
-
-## 4. 相机与 IMU 联合标定
+## 4. 单步相机与 IMU 联合标定
 
 内参通过后，使用**同一次棋盘录制**的 IMU 日志和刚生成的棋盘姿态。联合标定从 `intrinsics.json` 读取内角点行列和格边长。
 
@@ -137,8 +166,8 @@ $joint | Select-Object rotation_validated, gravity_direction_validated, time_off
 每次重做内参后都要同步重做联合标定。转换会核对 `joint.json` 中记录的 `intrinsics.json` 的 SHA-256，所以自定义标定目录时保持内参文件名为 `intrinsics.json`，并把同一份文件传给两条命令。例如，将新的标定结果保存在独立目录。
 
 ```powershell
-python camera-calibration/calibrate.py --session ".\data\checkerboard" --out .\calib-run\camera
-python uni-calibration/calibrate_imu.py --session ".\data\checkerboard" --poses .\calib-run\camera\board_poses.csv --intrinsics .\calib-run\camera\intrinsics.json --output .\calib-run\imu
+python camera-calibration/calibrate.py --session ".\data\checkerboard" --out .\calib-run\camera-calibration
+python uni-calibration/calibrate_imu.py --session ".\data\checkerboard" --poses .\calib-run\camera-calibration\board_poses.csv --intrinsics .\calib-run\camera-calibration\intrinsics.json --output .\calib-run\uni-calibration
 ```
 
 ## 5. 转换路面视频
@@ -148,7 +177,7 @@ python uni-calibration/calibrate_imu.py --session ".\data\checkerboard" --poses 
 ```powershell
 python panorama.py
 python panorama.py --session 2025_01_01_12_00_00 --orientation horizontal
-python panorama.py --input ".\data\road" --output ".\road-results" --intrinsics .\calib-run\camera\intrinsics.json --joint .\calib-run\imu\joint.json
+python panorama.py --input ".\data\road" --output ".\road-results" --intrinsics .\calib-run\camera-calibration\intrinsics.json --joint .\calib-run\uni-calibration\joint.json
 ```
 
 结果保存在输出根目录下对应的录制子目录。重跑同一段会更新该目录中的本次输出。要并排比较两个结果，可为第二次运行指定其他 `--output`。横向或竖向以道路主方向为准，转弯保有原来的平面几何。
@@ -190,11 +219,11 @@ python panorama.py --input ".\data\road" --output ".\road-results" --intrinsics 
 
 ## 6. 算法实现
 
-1. **时间配对与去畸变。** 用日志的实际纳秒时间统一视频和 IMU，应用验证过的有效时差。加速度变换到相机坐标，以时间邻近性及与重力模长的接近程度加权，作为俯仰和横滚先验。去偏后的角速度沿竖直方向积分，提供相对航向变化。工作分辨率保持原画幅比例，近地射线与有效去畸变范围限制参与匹配的像素。[日志与姿态初始化](panorama.py)
-2. **关键帧跟踪和位姿图。** 自动模式以金字塔 Lucas–Kanade 光流跨中间原帧传递地面特征，辅以 SIFT 匹配。先留出部分匹配，再用 USAC MAGSAC 拟合单应，并检查留出误差及内点分布。相邻帧建立时序边，近距离重访与远距离外观检索建立候选回访边。稀疏稳健最小二乘联合优化平面位置、航向、相对高度和倾角；地面对应点在同一平面内相互约束。自动模式在连接不完整时尝试更密的关键帧。[位姿图](panorama.py) · [回访检索](road_loops.py) · [稀疏优化](road_bundle.py)
-3. **转弯、掉头和重复路面。** 结合 IMU 航向、视觉航向和行进方向标记运动事件。远距离回访把候选路面校正到近似统一视角，再用双向描述子匹配、留出几何及原片纹理复核。逆向通行和转弯重叠的合并以多组可靠的同地对应为依据。转弯附近还会用长间隔影像以及轨迹附近的地面纹理复核位姿。[回访检索](road_loops.py) · [反向匹配](road_crossing.py) · [转弯重叠](road_turn_overlap.py)
-4. **路沿与转弯补采。** 直行段用多帧观测估计路沿方向。转弯附近的路沿修正只用反复可识别的**路沿与路面接触线**，并比较多视角下同一纵向位置的投影。修正需要保持相邻帧与留出匹配的一致性。补采帧分别对前后已定位关键帧验证，并使用多个有平移的近时刻视角确认可见地面；已有关键帧的位姿保持不变。[直线观测](road_geometry.py) · [直行修正](road_refine.py) · [路沿接触线](road_turn_curbs.py) · [像素支持](road_coverage.py)
-5. **覆盖、清晰度与输出方向。** 将多帧地面射线正投影到同一平面，以近时刻的实际重叠判断有效地面，优先使用有平移的观测。行进轨迹的局部直行方向按距离投票，反向通行对同一轴投票；行进证据不足时，用覆盖轮廓或地面基准轴。旋转、逆投影和去畸变合入一次原帧取样。双向缩小时进行面积预滤波；原始尺度下使用受相邻源像素范围限制的双三次插值，覆盖边缘使用双线性插值。输出逐像素以清晰度、采样密度、预估模糊和覆盖支持选择一帧，并写入来源索引。[覆盖判定](road_coverage.py) · [方向判定](road_orientation.py) · [原帧取样和图块](road_raster.py)
+1. **时间配对与去畸变。** 用日志的实际纳秒时间统一视频和 IMU，应用验证过的有效时差。加速度变换到相机坐标，以时间邻近性及与重力模长的接近程度加权，作为俯仰和横滚先验。去偏后的角速度沿竖直方向积分，提供相对航向变化。工作分辨率保持原画幅比例，近地射线与有效去畸变范围限制参与匹配的像素。[日志与姿态初始化](conversion/pipeline.py)
+2. **关键帧跟踪和位姿图。** 自动模式以金字塔 Lucas–Kanade 光流跨中间原帧传递地面特征，辅以 SIFT 匹配。先留出部分匹配，再用 USAC MAGSAC 拟合单应，并检查留出误差及内点分布。相邻帧建立时序边，近距离重访与远距离外观检索建立候选回访边。稀疏稳健最小二乘联合优化平面位置、航向、相对高度和倾角；地面对应点在同一平面内相互约束。自动模式在连接不完整时尝试更密的关键帧。[位姿图](conversion/pipeline.py) · [回访检索](conversion/registration/road_loops.py) · [稀疏优化](conversion/registration/road_bundle.py)
+3. **转弯、掉头和重复路面。** 结合 IMU 航向、视觉航向和行进方向标记运动事件。远距离回访把候选路面校正到近似统一视角，再用双向描述子匹配、留出几何及原片纹理复核。逆向通行和转弯重叠的合并以多组可靠的同地对应为依据。转弯附近还会用长间隔影像以及轨迹附近的地面纹理复核位姿。[回访检索](conversion/registration/road_loops.py) · [反向匹配](conversion/registration/road_crossing.py) · [转弯重叠](conversion/registration/road_turn_overlap.py)
+4. **路沿与转弯补采。** 直行段用多帧观测估计路沿方向。转弯附近的路沿修正只用反复可识别的**路沿与路面接触线**，并比较多视角下同一纵向位置的投影。修正需要保持相邻帧与留出匹配的一致性。补采帧分别对前后已定位关键帧验证，并使用多个有平移的近时刻视角确认可见地面；已有关键帧的位姿保持不变。[直线观测](conversion/registration/road_geometry.py) · [直行修正](conversion/registration/road_refine.py) · [路沿接触线](conversion/registration/road_turn_curbs.py) · [像素支持](conversion/rendering/road_coverage.py)
+5. **覆盖、清晰度与输出方向。** 将多帧地面射线正投影到同一平面，以近时刻的实际重叠判断有效地面，优先使用有平移的观测。行进轨迹的局部直行方向按距离投票，反向通行对同一轴投票；行进证据不足时，用覆盖轮廓或地面基准轴。旋转、逆投影和去畸变合入一次原帧取样。双向缩小时进行面积预滤波；原始尺度下使用受相邻源像素范围限制的双三次插值，覆盖边缘使用双线性插值。输出逐像素以清晰度、采样密度、预估模糊和覆盖支持选择一帧，并写入来源索引。[覆盖判定](conversion/rendering/road_coverage.py) · [方向判定](conversion/rendering/road_orientation.py) · [原帧取样和图块](conversion/rendering/road_raster.py)
 
 每帧的位姿变量为 `[x, y, yaw, log(height), pitch, roll]`。去畸变后的像素经内参逆矩阵变成相机射线。俯仰和横滚将射线转到地面基准，再按射线深度求交、乘以该帧相对高度，并用航向与平面平移放到统一坐标。代码把这些运算组合成一个平面单应，再左乘地面到输出栅格的矩阵。首帧的平面位置、航向和相机高度定义重建的参考系。
 

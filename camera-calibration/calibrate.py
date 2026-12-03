@@ -118,7 +118,7 @@ def collect(session, out, board):
         frames.append(index)
         observations.append(corners)
         extent = np.ptp(corners[:, 0, 0]) * np.ptp(corners[:, 0, 1])
-        if extent > best_preview * 1.2 and index < 500:
+        if best_preview < 0 or (index < 500 and extent > best_preview * 1.2):
             best_preview = extent
             cv.drawChessboardCorners(frame, board.pattern, corners, True)
             preview = cv.resize(frame, (size[0] // 2, size[1] // 2))

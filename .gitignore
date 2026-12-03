@@ -16,3 +16,7 @@ __pycache__/
 /data/
 /calib-run/
 /road-results/
+
+# Temporary calibration work and publication lock.
+.calibration-*/
+.calibration-publish.lock

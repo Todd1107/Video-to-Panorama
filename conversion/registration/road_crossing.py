@@ -5,7 +5,7 @@ from itertools import combinations
 import cv2 as cv
 import numpy as np
 
-from road_loops import GroundView, project
+from .road_loops import GroundView, project
 
 
 SCALE = 142.8
