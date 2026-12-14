@@ -45,6 +45,16 @@ def bounded_cubic(source, u, v, usable, samples):
         return
     roi = np.s_[y:y+h, x:x+w]
     candidate = cv.remap(source, u[roi], v[roi], cv.INTER_CUBIC)
+    # Restore a little edge contrast within one frame, before clamping to
+    # recorded colours. Ignore weak variation and unsupported neighbours.
+    gray = cv.cvtColor(candidate, cv.COLOR_BGR2GRAY)
+    smooth = cv.GaussianBlur(gray, (3, 3), .85)
+    detail = cv.subtract(gray, smooth, dtype=cv.CV_16S)
+    correction = np.clip(np.rint(detail*.16), -4, 4).astype(np.int16)
+    interior = cv.erode(mask[roi], np.ones((3, 3), np.uint8),
+                        borderType=cv.BORDER_CONSTANT, borderValue=0)
+    correction[interior == 0] = 0
+    cv.add(candidate, cv.merge([correction]*3), dst=candidate, dtype=cv.CV_8U)
     ix, iy = np.floor(u[roi]+1/64), np.floor(v[roi]+1/64)
     # A top-left anchored 2 × 2 filter gives the same four source samples
     # for every destination pixel without gathering each neighbour separately.
