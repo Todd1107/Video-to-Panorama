@@ -431,7 +431,7 @@ def refine_curb_geometry(frames, K, poses, edges, sections, crossings=()):
     return refine_straight_sections(frames, poses, sections, anchors, check, ties)
 
 
-def fit_opposite_passes(frames, K, baseline, warm, edges, sections, crossings):
+def fit_opposite_passes(frames, K, baseline, warm, edges, sections, crossings, independent=False):
     from .registration.road_bundle import bundle_passes
     from .registration.road_refine import line_targets
 
@@ -458,9 +458,13 @@ def fit_opposite_passes(frames, K, baseline, warm, edges, sections, crossings):
     by_time = sorted({i for i, *_ in crossings})
     reserve = set(by_time[2::5])
     degrees = {i: sum(item[0] == i for item in crossings) for i in by_time}
+    shifts = []
     for i, j, a, b, h, k in crossings:
         cross_test.append((i, j, h, k))
         if i not in reserve:
+            if independent:
+                delta = points_h(reference[i], a)-points_h(reference[j], b)
+                shifts.append(np.linalg.norm(np.median(delta, axis=0)))
             append(i, j, points_h(invK, a), points_h(invK, b), 2.2/np.sqrt(degrees[i]))
     if not local_test or len(reserve) < 2:
         return baseline, {'applied': False, 'reason': 'insufficient_image_holdout'}
@@ -470,22 +474,37 @@ def fit_opposite_passes(frames, K, baseline, warm, edges, sections, crossings):
         fid = s['indices']
         withheld = np.isin(fid, np.unique(fid)[2::5])
         pts = np.asarray(s['pixels'])
-        training.append({**s, 'indices': fid[~withheld], 'pixels': pts[~withheld],
-                         'points': np.vstack([points_h(reference[i], x[None]) for i, x in zip(fid[~withheld], pts[~withheld])])})
+        xy = np.vstack([points_h(reference[i], x[None]) for i, x in zip(fid[~withheld], pts[~withheld])])
+        if independent:
+            # A detector may switch between neighbouring stripes. Only trust
+            # a line already well localized in the training part of its pass.
+            normal = np.linalg.svd(xy-xy.mean(axis=0), full_matrices=False)[2][-1]
+            offsets = xy@normal
+            if np.percentile(abs(offsets-np.median(offsets)), 90) > .15:
+                continue
+        training.append({**s, 'indices': fid[~withheld], 'pixels': pts[~withheld], 'points': xy})
         held_lines.append((fid[withheld], pts[withheld]))
-    angle, offset, family = line_targets(training)
-    line_i = np.concatenate([np.array([indices[i] for i in s['indices']]) for s in training])
-    line_rays = np.column_stack((points_h(invK, np.vstack([s['pixels'] for s in training])), np.ones(len(line_i))))
-    line_group = np.repeat(np.arange(len(training)), [len(s['pixels']) for s in training])
-    lines = line_i, line_rays, line_group, family[line_group], angle, offset
+    if training:
+        angle, offset, family = line_targets(training)
+        line_i = np.concatenate([np.array([indices[i] for i in s['indices']]) for s in training])
+        line_rays = np.column_stack((points_h(invK, np.vstack([s['pixels'] for s in training])), np.ones(len(line_i))))
+        line_group = np.repeat(np.arange(len(training)), [len(s['pixels']) for s in training])
+        lines = line_i, line_rays, line_group, family[line_group], angle, offset
+    else:
+        angle, offset, family = np.empty(0), np.empty(0), np.empty(0, int)
+        lines = family, np.empty((0, 3)), family, family, angle, offset
     for i, j in zip(ids, ids[1:]):
         a, b = frames[i], frames[j]
         if a.imu_heading is not None and b.imu_heading is not None and b.t-a.t < .52:
             headings.append((indices[i], indices[j], b.imu_heading-a.imu_heading))
     hl, hr, delta = map(np.asarray, zip(*headings)) if headings else (np.empty(0),)*3
+    drift = min(6., 1.5*float(np.percentile(shifts, 95))) if shifts else 0.
     proposed, fitted, report = bundle_passes(np.asarray([warm[i] for i in ids]), np.asarray([baseline[i] for i in ids]),
         tuple(map(np.concatenate, zip(*groups))), lines, (hl.astype(int), hr.astype(int), delta),
-        np.diag(K)[:2], planar_projection, plane_basis)
+        np.diag(K)[:2], planar_projection, plane_basis, drift=drift)
+    if independent:
+        report.update(search='independent_pass_axes', drift_allowance_ground_units=drift,
+                      stable_lines=len(training), excluded_lines=len(sections)-len(training))
     corrected = dict(zip(ids, proposed))
     projected = {i: plane_h(p)@invK for i, p in corrected.items()}
 
@@ -516,7 +535,7 @@ def fit_opposite_passes(frames, K, baseline, warm, edges, sections, crossings):
 
 
 def refine_automatic_geometry(frames, K, poses, edges, sections, valid=None, source_colors=None):
-    from .registration.road_crossing import find_cross_heading_matches
+    from .registration.road_crossing import find_cross_heading_matches, find_return_matches
 
     crossings = find_cross_heading_matches(frames, poses, K, plane_h, sections)
     adjusted, evaluation = refine_curb_geometry(frames, K, poses, edges, sections)
@@ -525,6 +544,18 @@ def refine_automatic_geometry(frames, K, poses, edges, sections, valid=None, sou
         warm, _ = refine_curb_geometry(frames, K, poses, edges, sections,
                                        [item for item in crossings if item[0] not in withheld])
         adjusted, evaluation['opposite_pass_bundle'] = fit_opposite_passes(frames, K, adjusted, warm, edges, sections, crossings)
+        if not evaluation['opposite_pass_bundle']['applied']:
+            crossings = []
+    if not crossings:
+        crossings = find_return_matches(frames, poses, K, plane_h)
+        if crossings:
+            adjusted, result = fit_opposite_passes(frames, K, adjusted, adjusted, edges, sections,
+                                                   crossings, independent=True)
+            if 'opposite_pass_bundle' in evaluation:
+                result['previous_attempt'] = evaluation['opposite_pass_bundle']
+            evaluation['opposite_pass_bundle'] = result
+            if not result['applied']:
+                crossings = []
     if valid is not None:
         adjusted, turn_report = refine_turn_geometry(frames, K, adjusted, edges, crossings, valid)
         if turn_report:

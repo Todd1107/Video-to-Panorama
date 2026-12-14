@@ -35,7 +35,7 @@ def ground_to_ray(poses, points, plane_basis, derivatives=False):
 
 
 def bundle_passes(initial, reference, links, lines, headings, focal, planar_projection, plane_basis,
-                  active_poses=None, pose_prior=(34., 125., 125.), line_weight=128.):
+                  active_poses=None, pose_prior=(34., 125., 125.), line_weight=128., drift=0.):
     """Fit local and cross-pass image observations together in a fixed world gauge."""
     left, right, a, b, weight = links
     # Each pair contributes both forward and backward image-plane error.
@@ -62,8 +62,14 @@ def bundle_passes(initial, reference, links, lines, headings, focal, planar_proj
                  6*heading_left+2, 6*heading_right+2]
     # The first camera’s position, heading and scale define the atlas.
     start = np.r_[initial.ravel(), angles, offsets]
-    lower = np.r_[(reference-np.array([3., 3., .25, .37, .22, .22])).ravel(), angles-.12, offsets-1.6]
-    upper = np.r_[(reference+np.array([3., 3., .25, .37, .22, .22])).ravel(), angles+.12, offsets+1.6]
+    # A distant return can move both the camera and the fitted curb intercept.
+    # Bound the extra freedom by the measured training mismatch.
+    travel = max(3., drift)
+    limits = np.array([travel, travel, .25, .37, .22, .22])
+    angle_limit = min(.35, .12+.05*drift)
+    offset_limit = max(1.6, drift)
+    lower = np.r_[(reference-limits).ravel(), angles-angle_limit, offsets-offset_limit]
+    upper = np.r_[(reference+limits).ravel(), angles+angle_limit, offsets+offset_limit]
     lower[3:pose_size:6] = np.maximum(lower[3:pose_size:6], -.82)
     upper[3:pose_size:6] = np.minimum(upper[3:pose_size:6], .82)
     prior_weights = np.tile(pose_prior, (n, 1))

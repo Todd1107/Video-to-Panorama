@@ -97,7 +97,7 @@ def source_lines(gray, matrix, pose, detector):
     return candidates[:22]
 
 
-def walking_sections(frames, poses):
+def walking_sections(frames, poses, *, min_duration=5., min_samples=13):
     indices = np.array(sorted(poses))
     times = np.array([frames[i].t for i in indices])
     pos = np.array([poses[i] for i in indices])
@@ -135,13 +135,13 @@ def walking_sections(frames, poses):
                 end += 1
             window = run[begin:end]
             begin = end
-            if len(window) < 16 or times[window[-1]]-times[window[0]] < 5:
+            if len(window) < min_samples+3 or times[window[-1]]-times[window[0]] < min_duration:
                 continue
             chosen = []
             for j in window:
                 if not chosen or times[j]-times[chosen[-1]] >= .35:
                     chosen.append(j)
-            if len(chosen) >= 13:
+            if len(chosen) >= min_samples:
                 sections.append((indices[chosen], headings[chosen]))
     return sections
 
