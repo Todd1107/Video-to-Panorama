@@ -1,13 +1,26 @@
 """Check that edge enhancement respects source colours and support."""
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import cv2 as cv
 import numpy as np
 
-from conversion.rendering.road_raster import bounded_cubic
+from conversion.rendering.road_raster import DetailTiles, bounded_cubic, coherent_winners
 
 
 class TestRaster(unittest.TestCase):
+    def test_shifted_crack_does_not_gain_a_second_edge_from_a_score_spike(self):
+        old = np.full((24, 24), 160, np.uint8)
+        old[:, 9] = 40
+        new = np.roll(old, 3, axis=1)
+        scores = np.ones(old.shape, np.float32)
+        incoming = scores*.96
+        incoming[:, 12] = 1.03
+        wins = coherent_winners(scores, incoming, scores > 0)
+        result = np.where(wins, new, old)
+        np.testing.assert_array_equal(result, old)
+
     def test_detail_bounds(self):
         source = np.random.default_rng(17).integers(0, 256, (40, 40, 3), dtype=np.uint8)
         v, u = np.mgrid[3:35, 3:35].astype(np.float32) + .5
@@ -20,8 +33,42 @@ class TestRaster(unittest.TestCase):
                          neighbours.min(0), neighbours.max(0))
         delta = cv.absdiff(samples, before)
         self.assertFalse(samples[~valid].any())
-        self.assertFalse(delta[11, 11:14].any())
+        # A partial neighbourhood now contributes, but missing samples must
+        # not affect the result, whatever their projected colours would be.
+        alt = samples.copy()
+        alt[~valid] = 255
+        bounded_cubic(source, u, v, valid, alt)
+        np.testing.assert_array_equal(alt[valid], samples[valid])
         self.assertGreater(delta[valid].max(), 0)
         self.assertLessEqual(delta[valid].max(), 4)
         self.assertTrue((samples[valid] >= neighbours.min(0)[valid]).all())
         self.assertTrue((samples[valid] <= neighbours.max(0)[valid]).all())
+
+    def test_bilinear_border_excludes_unobserved_colours(self):
+        source = np.full((20, 20, 3), 140, np.uint8)
+        v, u = np.mgrid[2:16, 2:16].astype(np.float32) + .5
+        valid = u < 9
+        source[:, 10:] = 0
+        samples = cv.remap(source, u, v, cv.INTER_LINEAR)
+        bounded_cubic(source, u, v, u < 8, samples, valid)
+        self.assertTrue(np.all(samples[valid] == 140))
+
+    def test_seam_votes_across_tiles(self):
+        scores = np.ones((16, 16), np.float32)
+        incoming = scores*1.05
+        incoming[8, 7:9] = .98
+        incoming[6, 7] = .4
+        mask = scores > 0
+        mask[5, 9] = False
+        wins = coherent_winners(scores, incoming, mask)
+        self.assertTrue(wins[8, 7:9].all())
+        self.assertFalse(wins[6, 7] or wins[5, 9])
+        colour = np.full((16, 16, 3), 110, np.uint8)
+        with TemporaryDirectory() as scratch:
+            tiles = DetailTiles(Path(scratch), (16, 16), np.eye(3), np.uint16)
+            tiles.tile_size = 8
+            tiles.compose(0, 0, colour, scores, scores > 0, 0)
+            tiles.compose(0, 0, colour, incoming, mask, 1)
+            for x, y in tiles.positions:
+                actual = tiles.tile(x, y, 'r')['source'].copy()
+                np.testing.assert_array_equal(actual, 1+wins[y:y+8, x:x+8])

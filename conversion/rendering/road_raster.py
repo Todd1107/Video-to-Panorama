@@ -37,23 +37,28 @@ def native_focus_weight(image, raw_map, allowed):
     return cv.GaussianBlur(weight, (0, 0), 12.)
 
 
-def bounded_cubic(source, u, v, usable, samples):
+def bounded_cubic(source, u, v, usable, samples, supported=None):
     """Keep the cubic estimate within the four bracketing recorded samples."""
-    mask = usable.astype(np.uint8)
+    mask = (usable if supported is None else supported).astype(np.uint8)
     x, y, w, h = cv.boundingRect(mask)
     if not w:
         return
     roi = np.s_[y:y+h, x:x+w]
     candidate = cv.remap(source, u[roi], v[roi], cv.INTER_CUBIC)
+    # Keep the narrower bilinear footprint at coverage boundaries.
+    cv.copyTo(samples[roi], (~usable[roi]).astype(np.uint8), candidate)
     # Restore a little edge contrast within one frame, before clamping to
     # recorded colours. Ignore weak variation and unsupported neighbours.
     gray = cv.cvtColor(candidate, cv.COLOR_BGR2GRAY)
-    smooth = cv.GaussianBlur(gray, (3, 3), .85)
+    # Normalize the filter over witnessed samples only. Missing neighbours
+    # must not become a dark halo or disable contrast along the whole edge.
+    valid = mask[roi].astype(np.float32)
+    mass = cv.GaussianBlur(valid, (3, 3), .85, borderType=cv.BORDER_CONSTANT)
+    total = cv.GaussianBlur(gray*valid, (3, 3), .85, borderType=cv.BORDER_CONSTANT)
+    smooth = np.rint(total/np.maximum(mass, .01)).astype(np.uint8)
     detail = cv.subtract(gray, smooth, dtype=cv.CV_16S)
     correction = np.clip(np.rint(detail*.16), -4, 4).astype(np.int16)
-    interior = cv.erode(mask[roi], np.ones((3, 3), np.uint8),
-                        borderType=cv.BORDER_CONSTANT, borderValue=0)
-    correction[interior == 0] = 0
+    correction[mass < .70] = 0
     cv.add(candidate, cv.merge([correction]*3), dst=candidate, dtype=cv.CV_8U)
     ix, iy = np.floor(u[roi]+1/64), np.floor(v[roi]+1/64)
     # A top-left anchored 2 × 2 filter gives the same four source samples
@@ -122,7 +127,7 @@ def native_samples(pyramid, raw_map, support, transform, size):
         region = np.s_[y:y+h, x:x+w]
         u = (raw_x[region]+.5)*(source.shape[1]/raw_w)-.5
         v = (raw_y[region]+.5)*(source.shape[0]/raw_h)-.5
-        samples = cv.remap(source, u, v, cv.INTER_LINEAR)
+        samples = cv.remap(source, u, v, cv.INTER_LINEAR, borderMode=cv.BORDER_REPLICATE)
         if level == 0:
             # Keep wider interpolation kernels away from the boundary of verified ground.
             radius = int(np.ceil(2*support.shape[1]/raw_w))+1
@@ -130,15 +135,34 @@ def native_samples(pyramid, raw_map, support, transform, size):
                             borderType=cv.BORDER_CONSTANT, borderValue=0)
             interior = cv.remap((safe != 0).astype(np.float32), wx[region], wy[region], cv.INTER_LINEAR) >= 1.
             usable = take[region] & interior & (u >= 1.) & (u < raw_w-2.) & (v >= 1.) & (v < raw_h-2.)
-            bounded_cubic(source, u, v, usable, samples)
+            bounded_cubic(source, u, v, usable, samples, take[region])
         colour[region][take[region]] = samples[take[region]]
         pending &= ~take
     return colour, confirmed, quality
 
 
+def coherent_winners(scores, score, confirmed):
+    """Resolve near ties by local agreement to avoid fragmented seams."""
+    wins = confirmed & (score > scores)
+    overlap = confirmed & (scores > 0)
+    if not np.any(overlap):
+        return wins
+    # Neither a hole nor an uncovered part of the new view gets a vote.
+    votes = np.where(overlap, np.where(wins, 1, -1), 0).astype(np.int16)
+    margin = cv.boxFilter(votes, -1, (9, 9), normalize=False, borderType=cv.BORDER_CONSTANT)
+    close = overlap & (np.minimum(score, scores) >= .85*np.maximum(score, scores))
+    wins[close & (margin >= 9)] = True
+    wins[close & (margin <= -9)] = False
+    return wins
+
+
 def select_samples(canvas, scores, owners, colour, score, confirmed, frame_number):
     """Assign a pixel to one verified source frame, without blending across poses."""
-    wins = confirmed & (score > scores)
+    wins = coherent_winners(scores, score, confirmed)
+    assign_samples(canvas, scores, owners, colour, score, wins, frame_number)
+
+
+def assign_samples(canvas, scores, owners, colour, score, wins, frame_number):
     if canvas.strides[1] == 4 and scores.strides[1] == scores.itemsize:
         mask = wins.astype(np.uint8)
         # copyTo needs matching types to update the existing score buffer.
@@ -182,6 +206,10 @@ class DetailTiles:
     def compose(self, left, top, colour, score, confirmed, frame_number):
         right, bottom = left+confirmed.shape[1], top+confirmed.shape[0]
         step = self.tile_size
+        # Score the whole projected view before splitting it into tiles, so
+        # pixels on opposite sides of a tile boundary vote together.
+        previous = np.zeros_like(score)
+        parts = []
         for y in range(top//step*step, bottom, step):
             sy, ey = max(y, top), min(y+step, bottom)
             for x in range(left//step*step, right, step):
@@ -190,11 +218,18 @@ class DetailTiles:
                 if not np.any(confirmed[view]):
                     continue
                 coord = (x, y)
-                data = self.tile(x, y, 'r+' if coord in self.positions else 'w+')
-                tile = data[sy-y:ey-y, sx-x:ex-x]
-                select_samples(tile['pixels'], tile['score'], tile['source'], colour[view], score[view],
-                               confirmed[view], frame_number)
-                self.positions.add(coord)
+                area = np.s_[sy-y:ey-y, sx-x:ex-x]
+                if coord in self.positions:
+                    previous[view] = self.tile(x, y, 'r')[area]['score']
+                parts.append((coord, area, view))
+        wins = coherent_winners(previous, score, confirmed)
+        for coord, area, view in parts:
+            if not np.any(wins[view]):
+                continue
+            tile = self.tile(*coord, 'r+' if coord in self.positions else 'w+')[area]
+            assign_samples(tile['pixels'], tile['score'], tile['source'], colour[view], score[view],
+                           wins[view], frame_number)
+            self.positions.add(coord)
 
     def write(self, path, clip):
         manifest = []
