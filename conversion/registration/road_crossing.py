@@ -38,7 +38,7 @@ def corridor_view(frame, H, to_corridor, limits, sift, contrast):
     return GroundView(np.float32([k.pt for k in keypoints]), raw, image, mask, np.linalg.inv(local)), lo
 
 
-def verify_overlap(a, b, matcher, origins=None):
+def verify_overlap(a, b, matcher, origins=None, *, max_angle=.15):
     forward = matcher.knnMatch(a.descriptors, b.descriptors, k=2)
     reverse = matcher.knnMatch(b.descriptors, a.descriptors, k=1)
     pairs = [(p.queryIdx, p.trainIdx) for p, q in forward
@@ -60,7 +60,7 @@ def verify_overlap(a, b, matcher, origins=None):
         return None
     scale = np.linalg.norm(warp[:, 0])
     angle = abs(np.arctan2(warp[1, 0], warp[0, 0]))
-    if not .76 < scale < 1.30 or angle > .15:
+    if not .76 < scale < 1.30 or angle > max_angle:
         return None
     hold_error = np.linalg.norm(cv.transform(left[held][None], warp)[0]-right[held], axis=1)
     check = hold_error < 4.1

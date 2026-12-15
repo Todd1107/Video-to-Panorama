@@ -8,9 +8,10 @@ import numpy as np
 
 from conversion.pipeline import plane_h, points_h
 from conversion.registration.road_crossing import find_return_matches
+from conversion.registration.road_passes import opposite_links, refine_passes
 
 
-def passes(shared, side, periodic=False):
+def scene(shared, side, periodic=False):
     rng = np.random.default_rng(42)
     K = np.array([[310., 0., 179.5], [0., 310., 239.5], [0., 0., 1.]])
     ground_to_tex = np.array([[100., 0., 450.], [0., 100., 1600.], [0., 0., 1.]])
@@ -38,6 +39,11 @@ def passes(shared, side, periodic=False):
                 pose[:2] = np.array([[c, -s], [s, c]])@pose[:2]+[side*1.2, -.7]
                 pose[2] += angle
             poses[i] = pose
+    return frames, poses, K, actual
+
+
+def passes(shared, side, periodic=False):
+    frames, poses, K, actual = scene(shared, side, periodic)
     return find_return_matches(frames, poses, K, plane_h), actual
 
 
@@ -60,3 +66,31 @@ class TestReturnMatches(unittest.TestCase):
     def test_periodic_texture_without_unique_landmarks(self):
         matches, _ = passes(True, 1, periodic=True)
         self.assertFalse(matches)
+
+    def test_short_passes_with_uneven_turn_intervals(self):
+        order = list(range(15)) + list(range(30, 45)) + list(range(15))
+        for shared, periodic in [(True, False), (False, False), (True, True)]:
+            with self.subTest(shared=shared, periodic=periodic):
+                frames, poses, K, actual = scene(shared, 1, periodic)
+                views = [SimpleNamespace(t=j*.26 + (0., 2., 7.)[j//15], gray=frames[i].gray)
+                         for j, i in enumerate(order)]
+                path = {j: poses[i] for j, i in enumerate(order)}
+                transforms = {i: plane_h(p)@np.linalg.inv(K) for i, p in path.items()}
+                links = opposite_links(views, path, transforms)
+                if periodic or not shared:
+                    self.assertFalse(links)
+                    continue
+                self.assertEqual({q.second//15 for q in links}, {1, 2})
+                errors = np.concatenate([
+                    np.linalg.norm(points_h(actual[order[q.first]], q.left)
+                                   - points_h(actual[order[q.second]], q.right), axis=1)
+                    for q in links
+                ])
+                self.assertLess(np.percentile(errors, 90), .05)
+
+    def test_no_revisit_preserves_poses(self):
+        frames, poses, K, _ = scene(False, 1)
+        straight = {i: poses[i] for i in range(15)}
+        result, report = refine_passes(frames[:15], K, straight, [], np.ones_like(frames[0].gray))
+        self.assertIs(result, straight)
+        self.assertFalse(report['applied'])

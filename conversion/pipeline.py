@@ -563,6 +563,9 @@ def refine_automatic_geometry(frames, K, poses, edges, sections, valid=None, sou
         adjusted, overlap = refine_turn_overlap(frames, K, adjusted, edges, crossings, valid, sections, source_colors)
         if overlap:
             evaluation['turn_overlap'] = overlap
+        if turn_report:
+            from .registration.road_passes import refine_passes
+            adjusted, evaluation['pass_alignment'] = refine_passes(frames, K, adjusted, edges, valid)
     return adjusted, evaluation
 
 
@@ -836,15 +839,7 @@ def solve_graph(frames,K,review=None,temporal_tracks=None,valid=None,initial_gra
         poses, fit['automatic_curb_refinement'] = refine_automatic_geometry(
             frames, K, poses, edges, sections, valid, source_colors)
     Hs={i:plane_h(p)@invK for i,p in poses.items()}
-    checked=[]
-    for e in edges:
-        H=np.linalg.solve(Hs[e.j],Hs[e.i])
-        err=np.linalg.norm(points_h(H,e.held_left)-e.held_right,axis=1)
-        checked.append(dict(a=frames[e.i].number,b=frames[e.j].number,kind=e.kind,
-                            method=e.method,
-                            training_inliers=e.inliers,held_out_count=len(err),
-                            held_out_within_3px=int((err<3).sum()),
-                            held_out_median_px=round(float(np.median(err)),3)))
+    checked=check_edges(frames, Hs, edges)
     if curb is not None:
         curb_params = result.x[pose_size:]
         points = projected(params, curb_frames[held], curb_rays[held])
@@ -857,6 +852,19 @@ def solve_graph(frames,K,review=None,temporal_tracks=None,valid=None,initial_gra
                                           median_png_px=float(np.median(error[accepted])),
                                           p90_png_px=float(np.percentile(error[accepted], 90)))
     return Hs,poses,checked,fit
+
+
+def check_edges(frames, Hs, edges):
+    checked=[]
+    for e in edges:
+        H=np.linalg.solve(Hs[e.j],Hs[e.i])
+        err=np.linalg.norm(points_h(H,e.held_left)-e.held_right,axis=1)
+        checked.append(dict(a=frames[e.i].number,b=frames[e.j].number,kind=e.kind,
+                            method=e.method,
+                            training_inliers=e.inliers,held_out_count=len(err),
+                            held_out_within_3px=int((err<3).sum()),
+                            held_out_median_px=round(float(np.median(err)),3)))
+    return checked
 
 
 def motion_events(frames, poses, checked_edges):

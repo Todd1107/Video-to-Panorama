@@ -235,6 +235,11 @@ python panorama.py --input ".\data\road" --output ".\road-results" --intrinsics 
 
 在 `opposite_pass_bundle` 中，`search = independent_pass_axes` 表示使用了分段搜索，`applied` 表示是否采用结果。`held_out_cross_pass_median_p90_ground_units` 给出校正前后留出点的中位数和第 90 百分位误差，单位为首帧相机高度。`local_holdout_median_p90_working_px` 使用工作图像像素。即使 `registration_status` 为 `complete`，也只说明关键帧已连通。两程没有共同纹理、直行段过短或漂移超出搜索范围时，仍可能出现分叉或重复。
 
+对于短距离折返和间隔不一的多次掉头，自动模式在转弯几何复核后增加[跨程联合配准](conversion/registration/road_passes.py)。按时间抽取视角，用空间索引查找航向不同、地面视野接近的早期帧。对已有重叠区域，用正投影光流和局部纹理检查小偏差。对反向经过、初始偏差较大的区域，再用校正视角后的 SIFT 特征搜索。两种匹配都要求另一对不同帧给出相近的位移。优化时同时保留相邻帧和已有回环的可靠对应，无需指定掉头次数或间隔。
+
+`optimizer.automatic_curb_refinement.pass_alignment` 中的 `flow_pairs` 和 `feature_pairs` 分别统计两种匹配通过复核的帧对数。`held_out_frames` 列出留出的查询帧，其作为查询端的跨程对应不参与拟合。至少要有 4 个留出查询帧和 5 个不同的来源帧。`cross_median_p90_heights` 按校正前、后的顺序记录跨程误差中位数及第 90 百分位，乘以 `scale.pixels_per_first_camera_height` 可换算成全景像素。`temporal_median_p90_px` 记录工作图像中的邻帧误差。只有跨程两项误差均下降、各匹配方法及邻帧和已有回环通过复核时才采用校正，否则保留原位姿并记录 `applied = false`。这些指标反映匹配的一致性，无法保证每处接缝都改善。频繁回访会增加搜索与优化耗时，明显起伏的路面、阴影变化和高度重复的纹理仍可能造成局部错位。
+
+
 同一帧对的多个光流轨迹合并计算，共用 OpenCV 的图像金字塔。渲染的双三次颜色限制通过原帧上的 2 × 2 最小值、最大值滤波计算，再按投影位置查询。总览通过掩模更新获选像素，细节图块使用兼容其磁盘布局的数组写入。每条轨迹的通过条件、颜色边界及单帧像素归属规则沿用同一套判定。
 
 实际耗时随录制内容、覆盖面积及机器负载变化。
