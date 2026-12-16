@@ -566,6 +566,9 @@ def refine_automatic_geometry(frames, K, poses, edges, sections, valid=None, sou
         if turn_report:
             from .registration.road_passes import refine_passes
             adjusted, evaluation['pass_alignment'] = refine_passes(frames, K, adjusted, edges, valid)
+            from .registration.road_corridor import refine_corridor
+            adjusted, evaluation['corridor'] = refine_corridor(frames, K, adjusted, edges, valid, source_colors)
+            adjusted = recheck_turn_contacts(frames, K, adjusted, edges, valid, source_colors, evaluation)
     return adjusted, evaluation
 
 
@@ -1019,12 +1022,59 @@ def refine_traversed_surface(frames, K, poses, edges, crossings, valid, turns):
     return fit_turn_links(K, poses, Hs, edges, crossings, window, links, traversed_only=True)
 
 
-def refine_turn_overlap(frames, K, poses, edges, crossings, valid, sections=(), source_colors=None):
+def recheck_turn_contacts(frames, K, poses, edges, valid, source_colors, evaluation):
+    """Re-evaluate paired contacts if a later cross-pass adjustment moved the road."""
+    from .registration.road_geometry import detect_straight_sections
+    from .registration.road_corridor import percentiles, temporal_error
+
+    if (source_colors is None or not evaluation['pass_alignment']['applied']
+            or evaluation['corridor']['applied']):
+        return poses
+    retry = set()
+    for event in evaluation.get('turn_overlap', []):
+        contact = event.get('curb_contact', {})
+        if contact.get('tested_contacts', 0) >= 2 and not contact['applied']:
+            retry.add(event['start_frame'])
+    if not retry:
+        return poses
+    sections = detect_straight_sections(frames, poses, K, plane_h)
+    if len(sections) < 2:
+        return poses
+    candidate, reports = refine_turn_overlap(frames, K, poses, edges, [], valid, sections, source_colors,
+                                             retry_starts=retry)
+    result = dict(applied=False, turns=reports)
+    evaluation['turn_contact_recheck'] = result
+    if not reports:
+        return poses
+    for event in reports:
+        contact = event.get('curb_contact', {})
+        if not contact.get('applied') or contact['tested_contacts'] < 2:
+            return poses
+        overlap = contact['turn_overlap_median_p90_ground_units']
+        if not np.all(np.array(overlap['after']) < overlap['before']):
+            return poses
+    inverse = np.linalg.inv(K)
+    transforms = [{i: plane_h(p)@inverse for i, p in values.items()} for values in (poses, candidate)]
+    for kind in ('temporal', 'revisit', 'loop_closure'):
+        group = [e for e in edges if e.kind == kind]
+        if group:
+            before, after = percentiles(transforms, group, temporal_error)
+            result[kind+'_px'] = [before.tolist(), after.tolist()]
+            if not np.all(after <= before+[.10, .25]):
+                return poses
+    result['applied'] = True
+    return candidate
+
+
+def refine_turn_overlap(frames, K, poses, edges, crossings, valid, sections=(), source_colors=None,
+                        retry_starts=None):
     """Register repeated turn pavement using independent, rectified texture observations."""
     from .registration.road_bundle import bundle_passes
     from .registration.road_turn_overlap import find_turn_overlap
 
     turns = [event for event in motion_events(frames, poses, [])['turns'] if event['kind'] != 'camera_rotation']
+    if retry_starts is not None:
+        turns = [event for event in turns if event['start_frame'] in retry_starts]
     if not turns:
         return poses, []
     invK = np.linalg.inv(K)
