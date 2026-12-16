@@ -50,6 +50,43 @@ def scene(scale_rate, taper=0.0):
 
 
 class TestCorridor(unittest.TestCase):
+    def test_boundary_fit_requires_independent_matches(self):
+        from conversion.registration.road_boundaries import fit_boundaries
+
+        poses, K, edges, records, pairs, _ = scene(0.033)
+        args = poses, K, edges, np.array([0., 1.]), records
+        self.assertIs(fit_boundaries(*args, [])[0], poses)
+        corrected, report = fit_boundaries(*args, pairs)
+        self.assertTrue(report['applied'], report)
+        self.assertIsNot(corrected, poses)
+        self.assertTrue(np.all(np.array(report['after']) < report['before']))
+        self.assertLess(report['cross_heights'][1][1], report['cross_heights'][0][1])
+
+    def test_parallel_sides_need_shared_extent_and_direction(self):
+        from conversion.registration.road_boundaries import parallel_sides
+
+        h = {i: np.eye(3) for i in range(20)}
+        def side(y, start=0, slope=0):
+            x = np.linspace(start, start + 8, len(h))
+            return dict(indices=list(h), pixels=np.c_[x, y + slope*x])
+        self.assertIsNotNone(parallel_sides([side(0), side(3)], h))
+        self.assertIsNone(parallel_sides([side(0), side(3, start=6)], h))
+        self.assertIsNone(parallel_sides([side(0), side(3, slope=.1)], h))
+
+    def test_mask_hull_matches_dense_pixels(self):
+        import cv2 as cv
+        from conversion.registration.road_geometry import mask_hull
+
+        rng = np.random.default_rng(14)
+        for density in (0., .001, .25, 1.):
+            mask = np.uint8(rng.random((80, 95)) < density)*255
+            hull = mask_hull(mask)
+            if mask.any():
+                expected = cv.convexHull(cv.findNonZero(mask)).reshape(-1, 2)
+                self.assertEqual(set(map(tuple, hull)), set(map(tuple, expected)))
+            else:
+                self.assertIsNone(hull)
+
     def test_scale_drift(self):
         args = scene(0.033)
         corrected, diagnostics = corridor_fit(*args)

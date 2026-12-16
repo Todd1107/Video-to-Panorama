@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import cv2 as cv
 import numpy as np
 
-from .road_geometry import project
+from .road_geometry import mask_hull, project
 
 
 @dataclass
@@ -93,9 +93,9 @@ def find_turn_overlap(frames, poses, transforms, turns, valid, ground_mask, step
         views = {}
         for i in ids:
             mask = ground_mask(valid, grid, transforms[i][2], .34)
-            points = cv.findNonZero(mask)
+            points = mask_hull(mask)
             if points is not None:
-                bounds = cv.convexHull(points).reshape(-1, 2)
+                bounds = points
                 views[i] = GroundView(frames[i].gray, transforms[i], mask, bounds)
         pairs = []
         for j, target in views.items():

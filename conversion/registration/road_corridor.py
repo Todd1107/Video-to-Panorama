@@ -105,9 +105,48 @@ def percentiles(transforms, group, residual):
     )
 
 
+def corridor_links(poses, K, edges, pairs, reserve, preserve=False):
+    from ..pipeline import plane_h, turn_bundle_links
+
+    ids = sorted(poses)
+    inv = np.linalg.inv(K)
+    training = []
+    H = {i: plane_h(p) for i, p in poses.items()}
+    # Preserve the existing local warp and give extra weight to measured
+    # matches that already agree, including distant loop closures.
+    for e in edges:
+        a = e.left[::3]
+        b = project(np.linalg.solve(H[e.j], H[e.i]), a)
+        if preserve and e.kind != 'temporal':
+            training.append((e.i, e.j, a, b, 2.))
+        if e.kind == 'temporal':
+            training.append((e.i, e.j, a, b, 1.9))
+            stable = np.linalg.norm((b - e.right[::3]) * np.diag(K)[:2], axis=1) < 5.0
+            if stable.sum() >= 4:
+                training.append((e.i, e.j, a[stable], e.right[::3][stable], 1.6))
+        else:
+            stable = np.linalg.norm((b - e.right[::3]) * np.diag(K)[:2], axis=1) < 6.0
+            if stable.sum() >= 4:
+                training.append(
+                    (e.i, e.j, a[stable], e.right[::3][stable], 3.5 if e.kind == "loop_closure" else 1.8)
+                )
+    # Recheck different headings in the corrected ground coordinates.
+    for q in pairs:
+        if q.second not in reserve:
+            a = project(inv, q.left[:16])
+            b = project(inv, q.right[:16])
+            training.append((q.first, q.second, a, b, 0.85))
+            predicted = project(np.linalg.solve(H[q.second], H[q.first]), a)
+            stable = np.linalg.norm((predicted - b) * np.diag(K)[:2], axis=1) < 5.0
+            if stable.sum() >= 5:
+                training.append((q.first, q.second, a[stable], b[stable], 1.5))
+    links, _ = turn_bundle_links(ids, training)
+    return links
+
+
 def corridor_fit(poses, K, edges, records, pairs, reserve):
     """Fit a shared normal with separate offsets and check unused observations."""
-    from ..pipeline import plane_h, planar_projection, plane_basis, turn_bundle_links
+    from ..pipeline import plane_h, planar_projection, plane_basis
     from .road_bundle import bundle_passes
 
     pair = candidate_pair(records)
@@ -163,35 +202,7 @@ def corridor_fit(poses, K, edges, records, pairs, reserve):
         np.array([np.arctan2(normal[1], normal[0])]),
         offsets,
     )
-    training = []
-    H = {i: plane_h(p) for i, p in poses.items()}
-    # Preserve the existing local warp and give extra weight to measured
-    # matches that already agree, including distant loop closures.
-    for e in edges:
-        a = e.left[::3]
-        b = project(np.linalg.solve(H[e.j], H[e.i]), a)
-        if e.kind == 'temporal':
-            training.append((e.i, e.j, a, b, 1.9))
-            stable = np.linalg.norm((b - e.right[::3]) * np.diag(K)[:2], axis=1) < 5.0
-            if stable.sum() >= 4:
-                training.append((e.i, e.j, a[stable], e.right[::3][stable], 1.6))
-        else:
-            stable = np.linalg.norm((b - e.right[::3]) * np.diag(K)[:2], axis=1) < 6.0
-            if stable.sum() >= 4:
-                training.append(
-                    (e.i, e.j, a[stable], e.right[::3][stable], 3.5 if e.kind == "loop_closure" else 1.8)
-                )
-    # Recheck different headings in the corrected ground coordinates.
-    for q in pairs:
-        if q.second not in reserve:
-            a = project(inv, q.left[:16])
-            b = project(inv, q.right[:16])
-            training.append((q.first, q.second, a, b, 0.85))
-            predicted = project(np.linalg.solve(H[q.second], H[q.first]), a)
-            stable = np.linalg.norm((predicted - b) * np.diag(K)[:2], axis=1) < 5.0
-            if stable.sum() >= 5:
-                training.append((q.first, q.second, a[stable], b[stable], 1.5))
-    links, _ = turn_bundle_links(ids, training)
+    links = corridor_links(poses, K, edges, pairs, reserve)
     empty, z = np.empty(0), np.empty(0, int)
     target = reference.copy()
     station = target[:, :2] @ axis
@@ -305,7 +316,7 @@ def contact_segments(pair, colors, transforms, poses, valid):
             yield i, px, project(H, px), curb.outward
 
 
-def refine_corridor(frames, K, poses, edges, valid, source_colors):
+def refine_corridor(frames, K, poses, edges, valid, source_colors, evidence=None):
     from ..pipeline import plane_h, step_tracks, verify_matches
     from .road_passes import collect_links
 
@@ -355,4 +366,6 @@ def refine_corridor(frames, K, poses, edges, valid, source_colors):
         if np.any(after > before + tolerance):
             report.update(applied=False, rejected_window=kind)
             return poses, report
+    if evidence is not None:
+        evidence.extend(records)
     return fitted, report

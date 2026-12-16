@@ -6,7 +6,7 @@ import cv2 as cv
 import numpy as np
 from scipy.spatial import cKDTree
 
-from .road_geometry import project
+from .road_geometry import mask_hull, project
 from .road_turn_overlap import GroundView, Overlap, patch_agreement
 
 
@@ -46,10 +46,10 @@ def collect_links(frames, poses, transforms, valid, step_tracks, verify_matches)
         H = transforms[i]
         depth = H[2, 0]*x+H[2, 1]*y+H[2, 2]
         mask = np.where(depth >= .325, valid, 0).astype(np.uint8)
-        pixels = cv.findNonZero(mask)
+        pixels = mask_hull(mask)
         if pixels is None:
             return None
-        return GroundView(frames[i].gray, H, mask, cv.convexHull(pixels).reshape(-1, 2))
+        return GroundView(frames[i].gray, H, mask, pixels)
 
     pairs = []
     for n, j in enumerate(ids):

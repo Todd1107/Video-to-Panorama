@@ -6,6 +6,8 @@ import json
 import os
 import re
 import tempfile
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from functools import lru_cache
@@ -17,6 +19,7 @@ from scipy.optimize import least_squares
 from scipy.sparse import coo_matrix
 
 from .registration.road_bundle import ground_to_ray
+from .registration.road_geometry import mask_hull
 from .registration.road_loops import find_revisits
 from .registration.road_refine import refine_straight_sections
 from .rendering.road_coverage import TURN_SUPPORT_CONFIDENCE, supported_ground
@@ -171,6 +174,16 @@ def step_tracks(previous, gray, tracks, valid):
     return updated
 
 
+def worker_count():
+    return max(1, min(5, (os.cpu_count() or 2)//3))
+
+
+def describe(gray, region):
+    sift = cv.SIFT_create(nfeatures=2400, contrastThreshold=.012, edgeThreshold=12)
+    kp, des = sift.detectAndCompute(gray, region)
+    return np.array([k.pt for k in kp], np.float32).reshape(-1, 2), des
+
+
 def prepare(folder, calib, joint, review=None, maximum_spacing=7):
     times, imu, exposure_ns, metadata = frame_logs(folder)
     if not joint.get('rotation_validated') or not calib.get('validated'):
@@ -200,7 +213,7 @@ def prepare(folder, calib, joint, review=None, maximum_spacing=7):
     automatic = review is None or review['first_timestamp_ns'] != int(times[0])
     ray_grid = ((np.arange(wh[0], dtype=np.float32)[None, :] - K[0, 2])/K[0, 0],
                 (np.arange(wh[1], dtype=np.float32)[:, None] - K[1, 2])/K[1, 1])
-    sift = cv.SIFT_create(nfeatures=2400,contrastThreshold=.012,edgeThreshold=12)
+    descriptions = deque()
     cap = cv.VideoCapture(str(folder/'movie.mp4'))
     cap.set(cv.CAP_PROP_ORIENTATION_AUTO, 0)
     if [int(cap.get(cv.CAP_PROP_FRAME_WIDTH)),int(cap.get(cv.CAP_PROP_FRAME_HEIGHT))] != [width,height]:
@@ -211,50 +224,57 @@ def prepare(folder, calib, joint, review=None, maximum_spacing=7):
     previous = None
     pts_origin_ms = None
     pts_error_ms = []
-    for n, tn in enumerate(t):
-        if not cap.grab():
-            raise ValueError(f'Video ended before timestamp {n}')
-        keyframe = n >= next_number or n == len(t)-1
-        if not keyframe and not automatic:
-            continue
-        ok, bgr = cap.retrieve()
-        if not ok:
-            raise ValueError(f'Cannot decode frame {n}')
-        g = cv.cvtColor(cv.resize(bgr,wh,interpolation=cv.INTER_AREA),cv.COLOR_BGR2GRAY)
-        gray = cv.remap(g,mx,my,cv.INTER_LINEAR)
-        if automatic:
-            active_tracks = step_tracks(previous, gray, active_tracks, valid)
-            previous = gray
-        if not keyframe:
-            continue
-        pts_ms = cap.get(cv.CAP_PROP_POS_MSEC)
-        if pts_origin_ms is None:
-            pts_origin_ms = pts_ms
-        pts_error_ms.append(abs(pts_ms-pts_origin_ms-tn*1000))
-        w = np.exp(-.5*((imu_t-tn)/.5)**2) / (1+((np.linalg.norm(a_cam,axis=1)-9.81)/1.5)**2)
-        mean_up = np.average(a_cam,weights=w,axis=0)
-        mean_up /= np.linalg.norm(mean_up)
-        angles = np.array([np.arcsin(-mean_up[2]),np.arctan2(mean_up[1],mean_up[0])])
-        region = ground_mask(valid, ray_grid, -mean_up, .32) if automatic else feature_region
-        kp,des = sift.detectAndCompute(gray,region)
-        xy = np.array([k.pt for k in kp],np.float32).reshape(-1,2)
-        if automatic:
-            for anchor, origin, pixels in active_tracks:
-                temporal_tracks[(anchor, len(frames))] = (origin, pixels)
-            active_tracks = [track for track in active_tracks if track[0] == len(frames)-1]
-            seeds = feature_seeds(gray, region)
-            if len(seeds) >= 20:
-                active_tracks.append((len(frames), seeds, seeds))
-        exposure_ms = float(exposure_ns[n]*1e-6) if exposure_ns[n] > 0 else None
-        gyro_rate = float(np.interp(tn, imu_t, gr, left=np.nan, right=np.nan))
-        blur_px = None
-        if exposure_ms is not None and np.isfinite(gyro_rate):
-            blur_px = float(exposure_ms*1e-3*gyro_rate*np.mean(np.diag(K)[:2]))
-        imu_heading = float(np.interp(tn, imu_t, heading)) if imu_t[0] <= tn <= imu_t[-1] else None
-        frames.append(Frame(n,float(tn),gray,xy,des,angles,exposure_ms,blur_px,imu_heading))
-        near = abs(imu_t-tn)<.5
-        spin = max(gr[near]) if np.any(near) else 0
-        next_number = n+min(maximum_spacing, 2 if spin>1.5 else 4 if spin>.65 else 7)
+    def finish_descriptor(index):
+        frames[index].pixels, frames[index].descriptors = descriptions.popleft().result()
+
+    with ThreadPoolExecutor(max_workers=worker_count()) as pool:
+        for n, tn in enumerate(t):
+            if not cap.grab():
+                raise ValueError(f'Video ended before timestamp {n}')
+            keyframe = n >= next_number or n == len(t)-1
+            if not keyframe and not automatic:
+                continue
+            ok, bgr = cap.retrieve()
+            if not ok:
+                raise ValueError(f'Cannot decode frame {n}')
+            g = cv.cvtColor(cv.resize(bgr,wh,interpolation=cv.INTER_AREA),cv.COLOR_BGR2GRAY)
+            gray = cv.remap(g,mx,my,cv.INTER_LINEAR)
+            if automatic:
+                active_tracks = step_tracks(previous, gray, active_tracks, valid)
+                previous = gray
+            if not keyframe:
+                continue
+            pts_ms = cap.get(cv.CAP_PROP_POS_MSEC)
+            if pts_origin_ms is None:
+                pts_origin_ms = pts_ms
+            pts_error_ms.append(abs(pts_ms-pts_origin_ms-tn*1000))
+            w = np.exp(-.5*((imu_t-tn)/.5)**2) / (1+((np.linalg.norm(a_cam,axis=1)-9.81)/1.5)**2)
+            mean_up = np.average(a_cam,weights=w,axis=0)
+            mean_up /= np.linalg.norm(mean_up)
+            angles = np.array([np.arcsin(-mean_up[2]),np.arctan2(mean_up[1],mean_up[0])])
+            region = ground_mask(valid, ray_grid, -mean_up, .32) if automatic else feature_region
+            if len(descriptions) >= 2*worker_count():
+                finish_descriptor(len(frames)-len(descriptions))
+            descriptions.append(pool.submit(describe, gray, region))
+            if automatic:
+                for anchor, origin, pixels in active_tracks:
+                    temporal_tracks[(anchor, len(frames))] = (origin, pixels)
+                active_tracks = [track for track in active_tracks if track[0] == len(frames)-1]
+                seeds = feature_seeds(gray, region)
+                if len(seeds) >= 20:
+                    active_tracks.append((len(frames), seeds, seeds))
+            exposure_ms = float(exposure_ns[n]*1e-6) if exposure_ns[n] > 0 else None
+            gyro_rate = float(np.interp(tn, imu_t, gr, left=np.nan, right=np.nan))
+            blur_px = None
+            if exposure_ms is not None and np.isfinite(gyro_rate):
+                blur_px = float(exposure_ms*1e-3*gyro_rate*np.mean(np.diag(K)[:2]))
+            imu_heading = float(np.interp(tn, imu_t, heading)) if imu_t[0] <= tn <= imu_t[-1] else None
+            frames.append(Frame(n,float(tn),gray,None,None,angles,exposure_ms,blur_px,imu_heading))
+            near = abs(imu_t-tn)<.5
+            spin = max(gr[near]) if np.any(near) else 0
+            next_number = n+min(maximum_spacing, 2 if spin>1.5 else 4 if spin>.65 else 7)
+        while descriptions:
+            finish_descriptor(len(frames)-len(descriptions))
     if cap.grab():
         raise ValueError('Video has more frames than timestamps.')
     cap.release()
@@ -567,8 +587,13 @@ def refine_automatic_geometry(frames, K, poses, edges, sections, valid=None, sou
             from .registration.road_passes import refine_passes
             adjusted, evaluation['pass_alignment'] = refine_passes(frames, K, adjusted, edges, valid)
             from .registration.road_corridor import refine_corridor
-            adjusted, evaluation['corridor'] = refine_corridor(frames, K, adjusted, edges, valid, source_colors)
+            from .registration.road_boundaries import refine_boundaries
+            evidence = []
+            adjusted, evaluation['corridor'] = refine_corridor(
+                frames, K, adjusted, edges, valid, source_colors, evidence)
             adjusted = recheck_turn_contacts(frames, K, adjusted, edges, valid, source_colors, evaluation)
+            adjusted = refine_boundaries(frames, K, adjusted, edges, valid, source_colors, sections,
+                                         evaluation, evidence)
     return adjusted, evaluation
 
 
@@ -1560,9 +1585,9 @@ def render_session(folder,output,frames,Hs,poses,edges,K,resize,maps,valid,metad
 
         contours = {}
         for i in ids:
-            points = cv.findNonZero(allowed_at(i))
+            points = mask_hull(allowed_at(i))
             if points is not None:
-                contours[i] = cv.convexHull(points).reshape(-1, 2)
+                contours[i] = points
         ids = list(contours)
         if not ids:
             raise ValueError('No calibrated camera views point sufficiently toward the ground.')
@@ -1598,11 +1623,7 @@ def render_session(folder,output,frames,Hs,poses,edges,K,resize,maps,valid,metad
     cap=cv.VideoCapture(str(folder/'movie.mp4'))
     cap.set(cv.CAP_PROP_ORIENTATION_AUTO, 0)
     info=[]
-    for n in range(len(times)):
-        if not cap.grab():
-            raise ValueError(f'Decode failure at {n}')
-        if n not in frame_by_number:
-            continue
+    def render_view(n, bgr):
         i=frame_by_number[n]; f=frames[i]
         nearby = ids[bisect_left(view_times, f.t-1.5):bisect_right(view_times, f.t+1.5)]
         if automatic:
@@ -1617,9 +1638,6 @@ def render_session(folder,output,frames,Hs,poses,edges,K,resize,maps,valid,metad
             supported = trusted_support(i, frames, Hs, nearby, allowed, neighbour_masks, project_width)
             confidence, evidence = 1., None
         H=to_png@Hs[i]
-        ok,bgr=cap.retrieve()
-        if not ok:
-            raise ValueError(f'Decode failure at {n}')
         pyramid = image_pyramid(bgr)
         # Pixel ownership goes to one observation only. A broad distance taper
         # and frame-level focus score prefer central, sharp, supported imagery.
@@ -1633,23 +1651,51 @@ def render_session(folder,output,frames,Hs,poses,edges,K,resize,maps,valid,metad
             score_scale *= np.clip(1/(1+(motion_blur/4)**2), .4, 1)
         quality=np.sqrt(distance)*score_scale*confidence*native_focus_weight(bgr, raw_map, allowed)
         fallback = .03*score_scale if i in turn_views else None
-        (left,top), colour, score, confirmed = rasterize_view(pyramid, raw_map, H, contours[i], wh, supported,
-                                                              regular, quality, fallback)
-        area = np.s_[top:top+confirmed.shape[0], left:left+confirmed.shape[1]]
-        select_samples(canvas[area], best[area], source[area], colour, score, confirmed, n)
+        main = rasterize_view(pyramid, raw_map, H, contours[i], wh, supported, regular, quality, fallback)
+        tile = None
         if detail is not None:
-            (left,top), colour, score, confirmed = rasterize_view(
-                pyramid, raw_map, detail.transform@Hs[i], contours[i], (detail.width, detail.height),
-                supported, regular, quality, fallback)
-            detail.compose(left, top, colour, score, confirmed, n)
-        info.append(dict(frame=n,timestamp_ns=int(times[n]),
+            tile = rasterize_view(pyramid, raw_map, detail.transform@Hs[i], contours[i],
+                                  (detail.width, detail.height), supported, regular, quality, fallback)
+        record = dict(frame=n,timestamp_ns=int(times[n]),
                          H_undistorted_original_px_to_png=(H@resize).tolist(),
                          pose_xy_yaw_logheight_pitch_roll=poses[i].tolist(),
                          exposure_ms=f.exposure_ms, estimated_rotational_blur_working_px=f.rotational_blur_px,
                          estimated_capture_blur_working_px=motion_blur,
                          support_fraction_of_roi=round(float(np.count_nonzero(supported)/np.count_nonzero(allowed)),4),
-                         **({'coverage_evidence': evidence} if evidence is not None else {})))
-    cap.release()
+                         **({'coverage_evidence': evidence} if evidence is not None else {}))
+        return main, tile, record
+
+    def compose(result):
+        ((left, top), colour, score, confirmed), tile, record = result
+        n = record['frame']
+        area = np.s_[top:top+confirmed.shape[0], left:left+confirmed.shape[1]]
+        select_samples(canvas[area], best[area], source[area], colour, score, confirmed, n)
+        if tile is not None:
+            (left, top), colour, score, confirmed = tile
+            detail.compose(left, top, colour, score, confirmed, n)
+        info.append(record)
+
+    # Render independent observations concurrently. Resolve ownership strictly
+    # in recording order, with a bounded number of full-resolution rasters.
+    workers = worker_count() if detail is None else min(2, worker_count())
+    pending = deque()
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for n in range(len(times)):
+                if not cap.grab():
+                    raise ValueError(f'Decode failure at {n}')
+                if n not in frame_by_number:
+                    continue
+                ok, bgr = cap.retrieve()
+                if not ok:
+                    raise ValueError(f'Decode failure at {n}')
+                pending.append(pool.submit(render_view, n, bgr))
+                if len(pending) >= workers:
+                    compose(pending.popleft().result())
+            while pending:
+                compose(pending.popleft().result())
+    finally:
+        cap.release()
     reviewed_mask = None
     if curbs is not None:
         removed = apply_curb_mask(canvas, source, to_png, curbs['parameters'])
@@ -1817,7 +1863,7 @@ def main():
     p.add_argument('--joint',type=Path,default=ROOT/'uni-calibration'/'joint.json')
     p.add_argument('--road-masks',type=Path,help='JSON with optional reviewed ground outlines and occlusions by session.')
     args=p.parse_args()
-    cv.setNumThreads(2)
+    cv.setNumThreads(min(6, os.cpu_count() or 2))
     calib=load_json(args.intrinsics); joint=load_json(args.joint)
     if joint.get('input_sha256',{}).get('intrinsics.json')!=hashlib.sha256(args.intrinsics.read_bytes()).hexdigest():
         p.error('Camera/IMU solution references a different intrinsics file.')

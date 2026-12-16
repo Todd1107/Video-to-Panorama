@@ -277,3 +277,13 @@ def detect_straight_sections(frames, poses, K, plane_homography):
             lines[match]['family'] = a['family']
             paired.update((i, match))
     return lines
+
+
+def mask_hull(mask):
+    """Only the two endpoints of each occupied row can be extreme points."""
+    rows = np.flatnonzero(np.any(mask, axis=1))
+    if not len(rows):
+        return None
+    first = mask.argmax(axis=1)[rows]
+    last = mask.shape[1]-1-mask[:, ::-1].argmax(axis=1)[rows]
+    return cv.convexHull(np.int32(np.c_[np.r_[first, last], np.tile(rows, 2)])).reshape(-1, 2)

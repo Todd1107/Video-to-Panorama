@@ -136,7 +136,7 @@ def native_samples(pyramid, raw_map, support, transform, size):
             interior = cv.remap((safe != 0).astype(np.float32), wx[region], wy[region], cv.INTER_LINEAR) >= 1.
             usable = take[region] & interior & (u >= 1.) & (u < raw_w-2.) & (v >= 1.) & (v < raw_h-2.)
             bounded_cubic(source, u, v, usable, samples, take[region])
-        colour[region][take[region]] = samples[take[region]]
+        cv.copyTo(samples, take[region].astype(np.uint8), colour[region])
         pending &= ~take
     return colour, confirmed, quality
 
