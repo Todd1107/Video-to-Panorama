@@ -41,7 +41,7 @@ CURB_ROI = np.array([[.003, .005], [.003, .995], [.68, .995], [.68, .005]])
 # Approach left/right, departure left/right, then the approach's pavement joint.
 ROAD_LINE_ANGLE_COLUMNS = [0, 0, 3, 3, 0]
 ROAD_LINE_OFFSET_COLUMNS = [1, 2, 4, 5, 6]
-MATCHER = cv.BFMatcher(cv.NORM_L2)
+
 FLOW_OPTIONS = dict(winSize=(25, 25), maxLevel=3,
                     criteria=(cv.TERM_CRITERIA_EPS | cv.TERM_CRITERIA_COUNT, 25, .02))
 
@@ -134,7 +134,7 @@ def feature_mask(shape, polygon):
 def ground_mask(valid, ray_grid, direction, min_depth):
     ray_x, ray_y = ray_grid
     depth = ray_x*direction[0] + ray_y*direction[1] + direction[2]
-    return np.where(depth >= min_depth, valid, 0).astype(np.uint8)
+    return (depth >= min_depth).astype(np.uint8) * valid
 
 
 def feature_seeds(gray, mask):
@@ -227,24 +227,36 @@ def prepare(folder, calib, joint, review=None, maximum_spacing=7):
     def finish_descriptor(index):
         frames[index].pixels, frames[index].descriptors = descriptions.popleft().result()
 
-    with ThreadPoolExecutor(max_workers=worker_count()) as pool:
+    def decode(n):
+        if not cap.grab():
+            raise ValueError(f'Video ended before timestamp {n}')
+        ok, bgr = cap.retrieve()
+        if not ok:
+            raise ValueError(f'Cannot decode frame {n}')
+        g = cv.cvtColor(cv.resize(bgr, wh, interpolation=cv.INTER_AREA), cv.COLOR_BGR2GRAY)
+        return cv.remap(g, mx, my, cv.INTER_LINEAR), cap.get(cv.CAP_PROP_POS_MSEC)
+
+    # Only the single decoder touches the capture. Keep a bounded read-ahead
+    # while the main thread runs sequential forward/backward flow.
+    with ThreadPoolExecutor(max_workers=worker_count()) as pool, ThreadPoolExecutor(1) as decoder:
+        queued = deque()
         for n, tn in enumerate(t):
-            if not cap.grab():
-                raise ValueError(f'Video ended before timestamp {n}')
             keyframe = n >= next_number or n == len(t)-1
-            if not keyframe and not automatic:
+            if automatic:
+                while len(queued) < 3 and n+len(queued) < len(t):
+                    queued.append(decoder.submit(decode, n+len(queued)))
+                gray, pts_ms = queued.popleft().result()
+            elif keyframe:
+                gray, pts_ms = decode(n)
+            else:
+                if not cap.grab():
+                    raise ValueError(f'Video ended before timestamp {n}')
                 continue
-            ok, bgr = cap.retrieve()
-            if not ok:
-                raise ValueError(f'Cannot decode frame {n}')
-            g = cv.cvtColor(cv.resize(bgr,wh,interpolation=cv.INTER_AREA),cv.COLOR_BGR2GRAY)
-            gray = cv.remap(g,mx,my,cv.INTER_LINEAR)
             if automatic:
                 active_tracks = step_tracks(previous, gray, active_tracks, valid)
                 previous = gray
             if not keyframe:
                 continue
-            pts_ms = cap.get(cv.CAP_PROP_POS_MSEC)
             if pts_origin_ms is None:
                 pts_origin_ms = pts_ms
             pts_error_ms.append(abs(pts_ms-pts_origin_ms-tn*1000))
@@ -291,7 +303,7 @@ def prepare(folder, calib, joint, review=None, maximum_spacing=7):
 def match(a,b,strict):
     if a.descriptors is None or b.descriptors is None:
         return None
-    pairs = MATCHER.knnMatch(a.descriptors,b.descriptors,k=2)
+    pairs = cv.BFMatcher(cv.NORM_L2).knnMatch(a.descriptors,b.descriptors,k=2)
     raw = sorted((m for p in pairs if len(p)==2 for m,n in [p] if m.distance < (.74 if strict else .8)*n.distance),key=lambda m:m.distance)
     keep=[]; used=set()
     for m in raw:
@@ -675,6 +687,7 @@ def solve_graph(frames,K,review=None,temporal_tracks=None,valid=None,initial_gra
         trajectories.append(points_h(plane_h(initial[j])@invK,centres)[0])
     trajectories=np.array(trajectories)
     count=0
+    queries = []
     for j in sorted(seen):
         candidates=np.array([i for i in seen if i<j and frames[j].t-frames[i].t>.8],int)
         if not len(candidates):
@@ -688,7 +701,12 @@ def solve_graph(frames,K,review=None,temporal_tracks=None,valid=None,initial_gra
             if any(abs(frames[i].t-frames[k].t)<.6 for k in selected):
                 continue
             selected.append(i)
-            e=revisit_edge(i,j)
+            queries.append((i, j))
+    # Each match has its own matcher. Consume in acquisition order so the
+    # constraint order and the sparse solve stay independent of scheduling.
+    with ThreadPoolExecutor(max_workers=worker_count()) as pool:
+        results = pool.map(lambda pair: revisit_edge(*pair), queries)
+        for (i, j), e in zip(queries, results):
             if e:
                 a=points_h(plane_h(initial[i]),e.left)
                 b=points_h(plane_h(initial[j]),e.right)
@@ -1844,10 +1862,27 @@ def convert(folder,out,calib,joint,review,orientation='auto'):
         frames,K,resize,maps,valid,metadata,times,temporal_tracks=prepared
         metadata['temporal_sampling_attempts'] = attempts
     print(f'{folder.name}: {len(frames)} sampled frames',flush=True)
+    # Several independent geometry checks read the same chroma planes.
+    # Cache only within this recording and release before allocating the canvas.
+    colors = {}
+    capacity = (384 << 20) // (2 * valid.size)
     def source_colors(indices):
-        return read_curb_colors(folder, frames, indices, maps, valid.shape[::-1])
+        indices = list(indices)
+        missing = [i for i in indices if i not in colors]
+        stream = read_curb_colors(folder, frames, missing, maps, valid.shape[::-1])
+        for i in indices:
+            if i in colors:
+                yield i, colors[i]
+            else:
+                item = next(stream, None)
+                if item is None:
+                    return
+                if len(colors) < capacity:
+                    colors[i] = item[1]
+                yield item
 
     Hs,poses,edges,fit=solve_graph(frames,K,review,temporal_tracks,valid,graph,source_colors)
+    colors.clear()
     return render(folder,out/folder.name,frames,Hs,poses,edges,K,resize,maps,valid,metadata,times,fit,calib,joint,review,
                   orientation)
 

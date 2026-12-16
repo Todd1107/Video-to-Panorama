@@ -50,6 +50,24 @@ def scene(scale_rate, taper=0.0):
 
 
 class TestCorridor(unittest.TestCase):
+    def test_same_side_contacts_do_not_pin_longitudinal_motion(self):
+        from conversion.registration.road_boundaries import nearby_contacts
+
+        along = np.arange(32)*.2
+        points = np.c_[along, np.zeros_like(along)]
+        samples = np.vstack([points, points+[.03, .04], points+[.04, .03]])
+        views = np.repeat([0, 3, 6], len(points))
+        sides = np.zeros(len(samples))
+        normal = np.array([0., 1.])
+        a, b, _ = nearby_contacts(samples, views, sides, normal)
+        self.assertEqual(len(a), len(points))
+        self.assertEqual(len(np.unique(np.r_[a, b])), 2*len(a))
+        self.assertTrue(np.all(views[a] != views[b]))
+        self.assertIsNone(nearby_contacts(samples, views, views, normal))
+        self.assertIsNone(nearby_contacts(samples, sides, sides, normal))
+        samples[:, 1] += .1 * views
+        self.assertIsNone(nearby_contacts(samples, views, sides, normal))
+
     def test_boundary_fit_requires_independent_matches(self):
         from conversion.registration.road_boundaries import fit_boundaries
 

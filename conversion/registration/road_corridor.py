@@ -112,15 +112,18 @@ def corridor_links(poses, K, edges, pairs, reserve, preserve=False):
     inv = np.linalg.inv(K)
     training = []
     H = {i: plane_h(p) for i, p in poses.items()}
+    # Without a verified distant loop, distribute more constraints across
+    # the return view while anchoring the existing local and revisit warps.
+    reinforce = preserve and not any(e.kind == 'loop_closure' for e in edges)
     # Preserve the existing local warp and give extra weight to measured
     # matches that already agree, including distant loop closures.
     for e in edges:
         a = e.left[::3]
         b = project(np.linalg.solve(H[e.j], H[e.i]), a)
         if preserve and e.kind != 'temporal':
-            training.append((e.i, e.j, a, b, 2.))
+            training.append((e.i, e.j, a, b, 8.0 if reinforce else 2.0))
         if e.kind == 'temporal':
-            training.append((e.i, e.j, a, b, 1.9))
+            training.append((e.i, e.j, a, b, 3.0 if reinforce else 1.9))
             stable = np.linalg.norm((b - e.right[::3]) * np.diag(K)[:2], axis=1) < 5.0
             if stable.sum() >= 4:
                 training.append((e.i, e.j, a[stable], e.right[::3][stable], 1.6))
@@ -133,9 +136,12 @@ def corridor_links(poses, K, edges, pairs, reserve, preserve=False):
     # Recheck different headings in the corrected ground coordinates.
     for q in pairs:
         if q.second not in reserve:
-            a = project(inv, q.left[:16])
-            b = project(inv, q.right[:16])
-            training.append((q.first, q.second, a, b, 0.85))
+            take = slice(16)
+            if reinforce:
+                take = np.linspace(0, len(q.left)-1, min(len(q.left), 24), dtype=int)
+            a = project(inv, q.left[take])
+            b = project(inv, q.right[take])
+            training.append((q.first, q.second, a, b, 1.4 if reinforce else 0.85))
             predicted = project(np.linalg.solve(H[q.second], H[q.first]), a)
             stable = np.linalg.norm((predicted - b) * np.diag(K)[:2], axis=1) < 5.0
             if stable.sum() >= 5:

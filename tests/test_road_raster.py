@@ -10,6 +10,21 @@ from conversion.rendering.road_raster import DetailTiles, bounded_cubic, coheren
 
 
 class TestRaster(unittest.TestCase):
+    def test_seam_votes_on_partial_support_match_reference(self):
+        rng = np.random.default_rng(7)
+        scores = rng.random((62, 91), dtype=np.float32)
+        scores[scores < .28] = 0
+        new = rng.random(scores.shape, dtype=np.float32)
+        valid = rng.random(scores.shape) > .2
+        overlap = valid & (scores > 0)
+        wins = valid & (new > scores)
+        votes = np.where(overlap, np.where(wins, 1, -1), 0).astype(np.int16)
+        margin = cv.boxFilter(votes, -1, (9, 9), normalize=False, borderType=cv.BORDER_CONSTANT)
+        close = overlap & (np.minimum(scores, new) >= .85*np.maximum(scores, new))
+        wins[close & (margin >= 9)] = True
+        wins[close & (margin <= -9)] = False
+        np.testing.assert_array_equal(coherent_winners(scores, new, valid), wins)
+
     def test_shifted_crack_does_not_gain_a_second_edge_from_a_score_spike(self):
         old = np.full((24, 24), 160, np.uint8)
         old[:, 9] = 40

@@ -1,6 +1,7 @@
 """Find nonconsecutive observations of the same pavement in rectified views."""
 
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import cv2 as cv
@@ -95,16 +96,21 @@ def verify_pair(a, b, verify_matches, matcher):
 
 def find_revisits(frames, ids, ground_homographies, verify_matches, minimum_seconds=3.0):
     """Retrieve by appearance globally. Odometry proximity is not a prerequisite."""
-    sift = cv.SIFT_create(nfeatures=800, contrastThreshold=.010, edgeThreshold=10)
-    views = {}
+    from ..pipeline import worker_count
+
+    def rectify(i):
+        sift = cv.SIFT_create(nfeatures=800, contrastThreshold=.010, edgeThreshold=10)
+        return ground_view(frames[i].gray, ground_homographies[i], sift)
+
+    sampled = []
     previous = -np.inf
     for i in ids:
         if frames[i].t-previous < .37:
             continue
         previous = frames[i].t
-        view = ground_view(frames[i].gray, ground_homographies[i], sift)
-        if view is not None:
-            views[i] = view
+        sampled.append(i)
+    with ThreadPoolExecutor(max_workers=worker_count()) as pool:
+        views = {i: v for i, v in zip(sampled, pool.map(rectify, sampled)) if v is not None}
     if len(views) < 4:
         return []
     descriptors = np.vstack([view.descriptors for view in views.values()])

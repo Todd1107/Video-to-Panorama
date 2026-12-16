@@ -35,7 +35,7 @@ def ground_to_ray(poses, points, plane_basis, derivatives=False):
 
 
 def bundle_passes(initial, reference, links, lines, headings, focal, planar_projection, plane_basis,
-                  active_poses=None, pose_prior=(34., 125., 125.), line_weight=128., drift=0.):
+                  active_poses=None, pose_prior=(34., 125., 125.), line_weight=128., drift=0., line_pairs=None):
     """Fit local and cross-pass image observations together in a fixed world gauge."""
     left, right, a, b, weight = links
     # Each pair contributes both forward and backward image-plane error.
@@ -60,7 +60,7 @@ def bundle_passes(initial, reference, links, lines, headings, focal, planar_proj
                  pose_size+line_family, pose_size+len(angles)+line_group,
                  (6*np.arange(n)[:, None]+[3, 4, 5]).ravel(), [4, 5],
                  6*heading_left+2, 6*heading_right+2]
-    # The first camera’s position, heading and scale define the atlas.
+    # The first camera鈥檚 position, heading and scale define the atlas.
     start = np.r_[initial.ravel(), angles, offsets]
     # A distant return can move both the camera and the fitted curb intercept.
     # Bound the extra freedom by the measured training mismatch.
@@ -99,6 +99,11 @@ def bundle_passes(initial, reference, links, lines, headings, focal, planar_proj
         first_tilt = (poses[0, 4:]-reference[0, 4:])*first_tilt_weight
         r = np.r_[(weight*(pixels-targets)).ravel(), line_weight*curve, priors.ravel(), first_tilt,
                   2*heading_weight*np.sin(d_yaw/2)]
+        if line_pairs is not None:
+            # Same-side contacts constrain only the normal component. They
+            # carry no evidence about displacement along a featureless curb.
+            a_idx, b_idx, strength = line_pairs
+            r = np.r_[r, strength*(curve[a_idx]-curve[b_idx])]
         if not derivatives:
             return r
         src_j = (d_pixels_world@d_world)*weight[:, :, None]
@@ -108,7 +113,12 @@ def bundle_passes(initial, reference, links, lines, headings, focal, planar_proj
         yaw_j = heading_weight*np.cos(d_yaw/2)
         data = np.r_[src_j.ravel(), dst_j.ravel(), line_j.ravel(), theta_j, np.full(len(line_i), -line_weight),
                      prior_weights.ravel(), [first_tilt_weight]*2, -yaw_j, yaw_j]
-        return r, coo_matrix((data, (rows, cols)), shape=(row_count, len(start))).tocsr()[:, active]
+        jac = coo_matrix((data, (rows, cols)), shape=(row_count, len(start))).tocsr()[:, active]
+        if line_pairs is not None:
+            from scipy.sparse import vstack
+            extra = jac[line_rows[a_idx]]-jac[line_rows[b_idx]]
+            jac = vstack((jac, extra*(strength/line_weight)), format='csr')
+        return r, jac
 
     def cost(r):
         return float(np.sum(np.hypot(1., r/3.)-1.))

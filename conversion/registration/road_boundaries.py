@@ -80,6 +80,31 @@ def refine_boundaries(frames, K, poses, edges, valid, source_colors, sections, e
     return fitted
 
 
+def nearby_contacts(points, views, sides, normal):
+    """Pair independent views of almost the same station on a common side."""
+    from scipy.spatial import cKDTree
+
+    along = points @ np.array([-normal[1], normal[0]])
+    across = points @ normal
+    tree = cKDTree(np.c_[along, sides])
+    a, b = tree.query_pairs(.065, output_type='ndarray').T
+    distance = abs(views[a] - views[b])
+    keep = (distance >= 2) & (distance <= 16) & (abs(across[a] - across[b]) < .14)
+    a, b = a[keep], b[keep]
+    # Limit each observation's influence even where the camera pauses.
+    order = np.argsort(abs(along[a] - along[b]), kind='stable')
+    used = np.zeros(len(points), bool)
+    chosen = []
+    for k in order:
+        if used[a[k]] or used[b[k]]:
+            continue
+        used[a[k]] = used[b[k]] = True
+        chosen.append(k)
+    if len(chosen) < 24:
+        return None
+    return a[chosen], b[chosen], 340.
+
+
 def fit_boundaries(poses, K, edges, normal, records, pairs):
     from ..pipeline import plane_h, plane_basis, planar_projection
     from .road_bundle import bundle_passes
@@ -113,6 +138,8 @@ def fit_boundaries(poses, K, edges, normal, records, pairs):
     lines = (ix, np.c_[rays, np.ones(len(ix))], groups, np.zeros_like(ix), np.array([angle]), offsets)
     z = np.empty(0, int)
     active = np.arange(len(ids)) >= max(0, min(ix) - 8)
+    contacts = nearby_contacts(planar_projection(ref[ix], lines[1]), ix, groups, normal)
+    report['contact_pairs'] = len(contacts[0]) if contacts else 0
     candidate, params, stats = bundle_passes(
         ref,
         ref,
@@ -124,7 +151,8 @@ def fit_boundaries(poses, K, edges, normal, records, pairs):
         plane_basis,
         active_poses=active,
         pose_prior=(110.0, 380.0, 380.0),
-        line_weight=460.0,
+        line_weight=650.0,
+        line_pairs=contacts,
     )
     report.update(stats)
     if not np.isfinite(candidate).all() or not np.isfinite(params).all():

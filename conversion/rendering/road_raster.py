@@ -57,11 +57,11 @@ def bounded_cubic(source, u, v, usable, samples, supported=None):
     total = cv.GaussianBlur(gray*valid, (3, 3), .85, borderType=cv.BORDER_CONSTANT)
     smooth = np.rint(total/np.maximum(mass, .01)).astype(np.uint8)
     detail = cv.subtract(gray, smooth, dtype=cv.CV_16S)
-    correction = np.clip(np.rint(detail*.16), -4, 4).astype(np.int16)
+    correction = np.clip(np.rint(detail.astype(np.float32)*np.float32(.16)), -4, 4).astype(np.int16)
     correction[mass < .70] = 0
     cv.add(candidate, cv.merge([correction]*3), dst=candidate, dtype=cv.CV_8U)
     ix, iy = np.floor(u[roi]+1/64), np.floor(v[roi]+1/64)
-    # A top-left anchored 2 × 2 filter gives the same four source samples
+    # A top-left anchored 2 脳 2 filter gives the same four source samples
     # for every destination pixel without gathering each neighbour separately.
     kernel = np.ones((2, 2), np.uint8)
     lower = cv.erode(source, kernel, anchor=(0, 0))
@@ -148,11 +148,11 @@ def coherent_winners(scores, score, confirmed):
     if not np.any(overlap):
         return wins
     # Neither a hole nor an uncovered part of the new view gets a vote.
-    votes = np.where(overlap, np.where(wins, 1, -1), 0).astype(np.int16)
+    votes = (wins & overlap).astype(np.int16) * 2 - overlap
     margin = cv.boxFilter(votes, -1, (9, 9), normalize=False, borderType=cv.BORDER_CONSTANT)
     close = overlap & (np.minimum(score, scores) >= .85*np.maximum(score, scores))
-    wins[close & (margin >= 9)] = True
-    wins[close & (margin <= -9)] = False
+    wins |= close & (margin >= 9)
+    wins &= ~(close & (margin <= -9))
     return wins
 
 
