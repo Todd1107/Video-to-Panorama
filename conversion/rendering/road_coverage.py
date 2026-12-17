@@ -3,6 +3,8 @@
 import cv2 as cv
 import numpy as np
 
+from .. import accelerator
+
 
 TURN_SUPPORT_CONFIDENCE = np.float32(.48)
 
@@ -25,10 +27,13 @@ def _compare(current, current_mask, other, other_mask, warp, size, strict=False)
     warped = cv.warpPerspective(other, warp, size, flags=cv.INTER_LINEAR)
     # Warp the weight with the same interpolation as the image, including the border rule.
     available = (cv.warpPerspective(other_mask, warp, size, flags=cv.INTER_LINEAR) >= 1.) & current_mask
-    joint = available.astype(np.float32)
     if not np.any(available):
         return available, available
 
+    comparison = accelerator.dispatch('compare', current, warped, available, strict)
+    if comparison is not None:
+        return comparison
+    joint = available.astype(np.float32)
     # Normalized convolution keeps black remap borders and rejected pixels out of both views.
     # Blur the signed difference rather than each image, using the identical pixel support.
     delta = (current-warped.astype(np.float32))*joint

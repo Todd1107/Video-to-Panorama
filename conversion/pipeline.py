@@ -18,6 +18,8 @@ import numpy as np
 from scipy.optimize import least_squares
 from scipy.sparse import coo_matrix
 
+from . import accelerator
+from .rendering.road_raster import curb_preference
 from .registration.road_bundle import ground_to_ray
 from .registration.road_geometry import mask_hull
 from .registration.road_loops import find_revisits
@@ -303,8 +305,16 @@ def prepare(folder, calib, joint, review=None, maximum_spacing=7):
 def match(a,b,strict):
     if a.descriptors is None or b.descriptors is None:
         return None
-    pairs = cv.BFMatcher(cv.NORM_L2).knnMatch(a.descriptors,b.descriptors,k=2)
-    raw = sorted((m for p in pairs if len(p)==2 for m,n in [p] if m.distance < (.74 if strict else .8)*n.distance),key=lambda m:m.distance)
+    distances = accelerator.dispatch('match', a.descriptors, b.descriptors)
+    ratio = .74 if strict else .8
+    if distances is None:
+        pairs = cv.BFMatcher(cv.NORM_L2).knnMatch(a.descriptors, b.descriptors, k=2)
+        raw = [m for pair in pairs if len(pair) == 2 for m, n in [pair] if m.distance < ratio*n.distance]
+    else:
+        first, second = np.sqrt(distances[:, 1:].astype(np.float32)).T
+        passed = np.flatnonzero(first < ratio*second.astype(np.float64))
+        raw = [cv.DMatch(int(i), int(distances[i, 0]), float(first[i])) for i in passed]
+    raw.sort(key=lambda m: m.distance)
     keep=[]; used=set()
     for m in raw:
         if m.trainIdx not in used:
@@ -1641,6 +1651,8 @@ def render_session(folder,output,frames,Hs,poses,edges,K,resize,maps,valid,metad
     cap=cv.VideoCapture(str(folder/'movie.mp4'))
     cap.set(cv.CAP_PROP_ORIENTATION_AUTO, 0)
     info=[]
+    alignment = fit.get('automatic_curb_refinement', {}).get('boundary_alignment', {})
+    lines = alignment.get('contact_lines', []) if alignment.get('applied') else []
     def render_view(n, bgr):
         i=frame_by_number[n]; f=frames[i]
         nearby = ids[bisect_left(view_times, f.t-1.5):bisect_right(view_times, f.t+1.5)]
@@ -1670,10 +1682,12 @@ def render_session(folder,output,frames,Hs,poses,edges,K,resize,maps,valid,metad
         quality=np.sqrt(distance)*score_scale*confidence*native_focus_weight(bgr, raw_map, allowed)
         fallback = .03*score_scale if i in turn_views else None
         main = rasterize_view(pyramid, raw_map, H, contours[i], wh, supported, regular, quality, fallback)
+        curb_preference(main[2], main[0], to_png, poses[i], lines)
         tile = None
         if detail is not None:
             tile = rasterize_view(pyramid, raw_map, detail.transform@Hs[i], contours[i],
                                   (detail.width, detail.height), supported, regular, quality, fallback)
+            curb_preference(tile[2], tile[0], detail.transform, poses[i], lines)
         record = dict(frame=n,timestamp_ns=int(times[n]),
                          H_undistorted_original_px_to_png=(H@resize).tolist(),
                          pose_xy_yaw_logheight_pitch_roll=poses[i].tolist(),
@@ -1730,7 +1744,7 @@ def render_session(folder,output,frames,Hs,poses,edges,K,resize,maps,valid,metad
     if not np.any(source):
         raise ValueError('No validated ground coverage.')
     unmatched = [fr.number for i,fr in enumerate(frames[:keyframe_count]) if i not in contours]
-    report=dict(session=folder.name,projection='Orthographic projection onto a locally planar ground surface; no absolute ground scale or heading.',
+    report=dict(session=folder.name,accelerator=accelerator.status(),projection='Orthographic projection onto a locally planar ground surface; no absolute ground scale or heading.',
                 image_size_px=wh.tolist(),input_image_size_px=calib['image_size'],working_image_size_px=[w,h],
                 scale={'pixels_per_first_camera_height':float(scale),'metres_per_pixel':None},
                 orientation=orientation_report,
@@ -1897,7 +1911,10 @@ def main():
     p.add_argument('--intrinsics',type=Path,default=ROOT/'camera-calibration'/'intrinsics.json')
     p.add_argument('--joint',type=Path,default=ROOT/'uni-calibration'/'joint.json')
     p.add_argument('--road-masks',type=Path,help='JSON with optional reviewed ground outlines and occlusions by session.')
+    p.add_argument('--device', choices=('auto', 'cpu'), default='auto',
+                   help='Use compatible CUDA acceleration when available, or force CPU only.')
     args=p.parse_args()
+    accelerator.configure(args.device)
     cv.setNumThreads(min(6, os.cpu_count() or 2))
     calib=load_json(args.intrinsics); joint=load_json(args.joint)
     if joint.get('input_sha256',{}).get('intrinsics.json')!=hashlib.sha256(args.intrinsics.read_bytes()).hexdigest():

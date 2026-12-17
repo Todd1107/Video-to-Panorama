@@ -213,5 +213,15 @@ def fit_boundaries(poses, K, edges, normal, records, pairs):
             cross_heights=cross.tolist(),
         )
         if accepted:
+            # Bound view selection to the extent actually supported by the
+            # two measured ground contacts, in the corrected ground system.
+            axis = np.array([-np.sin(theta), np.cos(theta)])
+            report['contact_lines'] = []
+            for j, sign in enumerate((-1, 1)):
+                stations = np.concatenate([project(h[i], px) @ axis for i, px, _, n in records
+                                           if n @ normal * sign > 0 and i not in hold])
+                report['contact_lines'].append(dict(
+                    normal=[float(np.cos(theta)), float(np.sin(theta))],
+                    offset=float(intercepts[j]), extent=np.percentile(stations, [2, 98]).tolist()))
             return fitted, report
     return poses, report

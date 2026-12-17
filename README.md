@@ -27,6 +27,17 @@ conda activate road-panorama
 python -m pip install opencv-python==5.0.0.93 numpy==2.4.6 scipy==1.17.1
 ```
 
+### 可选 GPU 加速
+
+默认 `--device auto` 会尝试使用当前可见的 NVIDIA CUDA 设备。只用 CPU 时无需安装额外依赖，也可用 `python panorama.py --device cpu` 跳过 GPU 探测。下列可选组合在 Windows、Python 3.11 和兼容 CUDA 12.8 的驱动上验证过。请根据驱动选择兼容的 CuPy 发行包，同一环境只安装一种 CuPy。
+
+```powershell
+python -m pip install cupy-cuda12x==13.6.0 nvidia-cuda-runtime-cu12==12.8.90 nvidia-cuda-nvrtc-cu12==12.8.93
+python panorama.py --device auto
+```
+
+自动模式检查当前设备的计算能力（至少 6.1）、空闲显存（至少 512 MiB）及内核编译结果。转换器的独立临时显存池上限取启动时空闲显存的一半和 768 MiB 中较小者，CUDA 上下文及驱动自身开销另计。没有合适的显卡、CuPy、运行库或驱动时，程序直接使用 CPU。运行中遇到 CUDA 错误或显存不足时，当前计算由 CPU 重试，本次进程的后续转换继续走 CPU。已完成的有效观测保留。`metadata.json` 的 `accelerator.active` 是完成时启用的后端，`fallback` 记录手动选择 CPU 或自动回退的原因，正常启用 CUDA 时为 `null`。首次编译、数据传输和视频长度均会影响实际耗时。
+
 ## 2. 目录结构与录制数据
 
 | 位置 | 内容 |
@@ -189,6 +200,7 @@ python panorama.py --input ".\data\road" --output ".\road-results" --intrinsics 
 | `--input 目录` | `toBeConverted` | MarsLogger 录制目录的上一级 |
 | `--output 目录` | `converted` | 全景输出根目录 |
 | `--session 录制目录名` | 省略时按名称依次转换输入根目录中符合 `YYYY_MM_DD_HH_MM_SS` 形式的目录 | 例如 `2025_01_01_12_00_00` |
+| `--device 模式` | `auto` | 自动探测并在不可用时回退到 CPU。指定 `cpu` 强制全程使用 CPU |
 | `--orientation 模式` | `auto` | `auto` 对齐到最近的水平或竖直轴，`horizontal` 对齐到水平轴，`vertical` 对齐到竖直轴 |
 | `--intrinsics 文件` | `camera-calibration/intrinsics.json` | 使用已验证的相机内参文件 |
 | `--joint 文件` | `uni-calibration/joint.json` | 使用与内参指纹一致且旋转、重力方向、时差检查通过的联合标定文件 |
@@ -239,11 +251,15 @@ python panorama.py --input ".\data\road" --output ".\road-results" --intrinsics 
 
 `optimizer.automatic_curb_refinement.pass_alignment` 中的 `flow_pairs` 和 `feature_pairs` 分别统计两种匹配通过复核的帧对数。`held_out_frames` 列出留出的查询帧，其作为查询端的跨程对应不参与拟合。至少要有 4 个留出查询帧和 5 个不同的来源帧。`cross_median_p90_heights` 按校正前、后的顺序记录跨程误差中位数及第 90 百分位，乘以 `scale.pixels_per_first_camera_height` 可换算成全景像素。`temporal_median_p90_px` 记录工作图像中的邻帧误差。只有跨程两项误差均下降、各匹配方法及邻帧和已有回环通过复核时才采用校正，否则保留原位姿并记录 `applied = false`。这些指标反映匹配的一致性，无法保证每处接缝都改善。频繁回访会增加搜索与优化耗时，明显起伏的路面、阴影变化和高度重复的纹理仍可能造成局部错位。
 
+[可选 CUDA 后端](conversion/accelerator.py) 对整数型 SIFT 直方图执行精确平方距离搜索，按距离和原索引保留前两个候选。小规模或非整数描述子继续使用 OpenCV。比例测试、几何复核及稀疏位姿求解仍在 CPU 上进行。渲染时 GPU 计算逆投影坐标、局部采样密度和重叠区域的归一化滤波。接近曝光或残差阈值的比较交给 CPU 复核。原帧插值、来源帧竞争和透明通道规则由两种后端共用。不同硬件下应同时比较输出、覆盖和耗时，程序没有固定加速倍数。
+
 转换入口按 CPU 数量限制并发。自动模式用单独的解码线程预读最多 3 帧，双向光流仍按时间顺序跟踪。近距离回访匹配和远距离回环的视角校正可以并行执行，结果按采集顺序汇总。多次复核路沿时，在单段录制内复用已解码的 Lab 色度通道，缓存的图像数据最多占用 384 MiB，开始渲染前释放。特征提取和各帧投影最多并行处理 5 帧，生成细节图块时投影上限为 2 帧。视频按顺序解码，投影结果按帧号合成，避免线程完成顺序改变同分像素的来源。OpenCV 最多使用 6 个线程。命令行入口在未设置时将 `OPENBLAS_NUM_THREADS` 和 `MKL_NUM_THREADS` 分别设为 1，减少小规模矩阵运算的线程调度开销。并发会增加峰值内存，实际耗时取决于视频长度、回访数量和硬件。不同数值库及线程设置可能带来浮点差异。
 
 自动模式在转弯配准后还会检查[两侧路沿与尺度漂移](conversion/registration/road_corridor.py)。当估计相机对数高度的第 95 和第 5 百分位相差至少 0.09 时，按时间抽取原始视频帧。通过 Lab 色度变化寻找朝外、走向相近、沿路有共同覆盖范围的两组边界，再从路面向外追踪持续的色度变化。只有路宽变化趋势和相机尺度漂移一致，且有足够的跨方向匹配时，才尝试给两侧边界共用一个方向。间距由观测估计。联合求解会约束相邻帧、回访和回环，并保留校正区之前的位姿。校正直接用于原帧正投影，未观测区域仍为透明。原片中的缺漆、井盖错缝和被遮挡的线条不会被自动补画。
 
 跨程对齐通过后，如果上述尺度修正已采用，或单次掉头两侧有足够长、近似平行且纵向重叠的路沿，程序会[复核两侧边界](conversion/registration/road_boundaries.py)。它从原帧重新定位接触线，联合估计相机位姿、两侧的共同方向及各自偏移。按帧留出约四分之一的路沿观测和跨程匹配进行检查。训练时，在同侧路沿的不同视角中选取纵向位置相近的点，每个观测最多配对一次。配对足够时，额外约束它们在路沿法线方向上的位置差，减少切换来源帧时的错台。该约束不限制沿路方向的位移。没有经过验证的远距离回环时，程序从每组跨程匹配中均匀选取最多 24 个训练点，同时加强对相邻帧和已有回访位姿的保护。依次尝试完整、65% 和 40% 的修正量，若路沿改善不足，或相邻帧、跨程、回环或回访误差增量超限，则保留复核前的位姿。不会把掉头区域拉伸到指定宽度。真实缓慢变宽的道路和高出地面的路缘仍可能引起误判。
+
+两侧边界校正通过后，`contact_lines` 保存校正后地面坐标中的法向量、截距和有效纵向范围。渲染在这些路沿附近降低远距离斜视观测的选取权重，减小高起路沿在不同视角下产生的错台。权重沿边界外侧和观测区间端点渐变，只有单个有效来源的位置仍保留原观测。这一步不改变相机位姿或覆盖范围，无法消除所有立体物体的投影误差。
 
 进入复核时，`optimizer.automatic_curb_refinement.boundary_alignment` 记录是否采用（`applied`）、实际参与约束的同侧路沿点对数（`contact_pairs`）及试用比例（`fraction`）。拟合完成后，`before` 和 `after` 分别记录两侧路沿的中位和第 90 百分位偏差，`cross_heights` 记录修正前后的跨程误差，均以首帧相机高度为单位。`temporal_px`、`revisit_px` 和 `loop_closure_px` 按存在的匹配类型记录修正前后的中位和第 90 百分位误差，单位为配准工作图像素。单项误差允许小幅增加，拒绝时的候选指标不代表最终成图。
 

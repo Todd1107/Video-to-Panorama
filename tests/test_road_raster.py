@@ -10,6 +10,24 @@ from conversion.rendering.road_raster import DetailTiles, bounded_cubic, coheren
 
 
 class TestRaster(unittest.TestCase):
+    def test_curb_preference_only_changes_oblique_scores_in_band(self):
+        from conversion.rendering.road_raster import curb_preference
+
+        score = np.ones((200, 200), np.float32)
+        h = np.diag([100., 100., 1.])
+        line = dict(normal=[0., 1.], offset=1., extent=[-1.25, -.75])
+        curb_preference(score, (0, 0), h, np.array([0., .8, 0., 0.]), [line])
+        np.testing.assert_array_equal(score, 1.)
+        curb_preference(score, (0, 0), h, np.array([0., 4., 0., 0.]), [line])
+        self.assertLess(score[100, 100], .3)
+        self.assertTrue(np.all(score > 0))
+        self.assertEqual(score[100, 0], 1.)
+        self.assertEqual(score[0, 100], 1.)
+        rotated = np.array([[0., 100., 0.], [100., 0., 0.], [0., 0., 1.]])
+        patch = np.ones((70, 60), np.float32)
+        curb_preference(patch, (70, 90), rotated, np.array([0., 4., 0., 0.]), [line])
+        np.testing.assert_allclose(patch, score.T[90:160, 70:130])
+
     def test_seam_votes_on_partial_support_match_reference(self):
         rng = np.random.default_rng(7)
         scores = rng.random((62, 91), dtype=np.float32)
